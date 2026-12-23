@@ -4201,7 +4201,11 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
                           complement_host_ && complement_device_ && complement_bytes_ > 0;
     const size_t total = eligible ? (size_t) rotate_total : (size_t) n * (size_t) blob;
     void* p = nullptr;
-    if (cudaHostAlloc(&p, total, eligible ? cudaHostAllocMapped : cudaHostAllocDefault) == cudaSuccess && p != nullptr) {
+    // STRATA_EXCHANGE_ROTATE: after a rotation this region holds resident experts (the evicted ones took the places of the
+    // incoming ones), which the other card's copies read from and whose mapped alias (device_alias, --pcie-frac) any
+    // card may use - as for the complement, so Portable too: without it a layer split's second card sees the region as
+    // pageable (its H2D copies stage through the driver) and the alias is not valid there.
+    if (cudaHostAlloc(&p, total, eligible ? (cudaHostAllocMapped | cudaHostAllocPortable) : cudaHostAllocDefault) == cudaSuccess && p != nullptr) {
         xstage_pinned_ = true;
     } else {
         (void) cudaGetLastError();
@@ -4249,16 +4253,23 @@ uint8_t* FileExpertSource::exchange_buffer(int64_t q, int64_t layer) const {
 }
 
 bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q) {
-    if (out < 0 || out >= n_expert_ || !has_resident(layer, in) || has_resident(layer, out) ||
-        exchange_buffer(q, layer) == nullptr) return false;
+    return stage_exchange(layer, in, layer, out, q);
+}
+
+bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t layer_out, int64_t out, int64_t q) {
+    if (layer_out < 0 || layer_out >= n_layers_ || layer < 0 || layer >= n_layers_) return false;
+    // `out`'s blob goes into `in`'s RAM place: the same size, or it would not fit (or leave a gap)
+    if (layer_blob_bytes_[(size_t) layer] != layer_blob_bytes_[(size_t) layer_out]) return false;
+    if (out < 0 || out >= n_expert_ || !has_resident(layer, in) || has_resident(layer_out, out) ||
+        exchange_buffer(q, layer_out) == nullptr) return false;
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
-    const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
+    const size_t i_out = (size_t) layer_out * (size_t) n_expert_ + (size_t) out;
     if (override_.empty()) override_.assign((size_t) blobs_, nullptr);
     if (override_[i_out] != nullptr) return false;
     for (const Exchange& x : staged_)
         if (x.in == i_in || x.q == q) return false;
-    override_[i_out] = exchange_buffer(q, layer);
-    staged_.push_back({i_in, i_out, q, layer_blob_bytes_[(size_t) layer]});
+    override_[i_out] = exchange_buffer(q, layer_out);
+    staged_.push_back({i_in, i_out, q, layer_blob_bytes_[(size_t) layer_out]});
     return true;
 }
 

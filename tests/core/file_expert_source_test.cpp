@@ -904,6 +904,98 @@ void test_foresight_exchange(bool two_phase) {
     src.close();
 }
 
+// An exchange whose `out` is on another layer than `in` (two layers of one card, one blob size).  The
+// evicted expert of layer A leaves its slot for an expert of layer B, whose RAM place the evicted blob takes; the bytes
+// stay exact in every storage mode (copy, rotation, pageable) and over many round trips.
+void test_cross_layer_exchange(bool rotate, bool pin) {
+    using namespace strata::core;
+    using namespace strata::kernels::cpu;
+#if defined(_WIN32)
+    _putenv_s("STRATA_EXCHANGE_ROTATE", rotate ? "1" : "0");
+#else
+    setenv("STRATA_EXCHANGE_ROTATE", rotate ? "1" : "0", 1);
+#endif
+    TempDirectory dir;
+    std::string err;
+    require(expert_layout_load(dir.path.string(), 2, 5, err), err);
+    const size_t bytes = (size_t) BLOB;
+    std::vector<std::vector<uint8_t>> truth(10, std::vector<uint8_t>(bytes));
+    auto T = [&](int l, int e) -> const std::vector<uint8_t>& { return truth[(size_t) (l * 5 + e)]; };
+    {
+        std::ofstream out(dir.path / "experts.bin", std::ios::binary);
+        for (size_t i = 0; i < truth.size(); ++i) {
+            for (size_t b = 0; b < bytes; ++b) truth[i][b] = (uint8_t) ((b * 131u + i * 37u) ^ (b >> 8));
+            out.write((const char*) truth[i].data(), (std::streamsize) bytes);
+        }
+        require((bool) out, "fixture write failed");
+    }
+    FileExpertSource src;
+    ExpertCache cache;
+    require(src.open(dir.path.string(), 2, 5, err), err);
+    require(cache.open(2, 2, 5, BLOB, err), err);
+    // VRAM: (0,2) in slot 0, (1,3) in slot 1.  RAM budget of four experts: (0,0) (1,0) (0,1) (1,1); the rest on the file tier
+    for (const auto& [l, e] : std::vector<std::pair<int, int>>{{0, 2}, {1, 3}}) {
+        const int slot = cache.admit(l, e);
+        require(slot >= 0 && cache.fill_slot_blocking(slot, T(l, e).data(), err), err);
+    }
+    const std::vector<std::pair<int32_t, int32_t>> rank{{0,0},{1,0},{0,1},{1,1},{0,4},{1,4},{0,2},{1,3}};
+    require(src.pin_cache_complement(cache, err, pin, {}, -1, 0, 4 * bytes, &rank), err);
+    require(src.reserve_exchanges(2, err), err);
+    require(src.exchange_rotation() == (rotate && pin), "rotation activation/fallback wrong");
+    require(src.has_resident(0, 0) && src.has_resident(1, 0) && src.has_resident(0, 1) && src.has_resident(1, 1) &&
+                !src.has_resident(0, 2) && !src.has_resident(1, 4), "fixture residency wrong");
+    std::vector<uint8_t> actual(bytes);
+    auto holds = [&](int l, int e) {
+        const uint8_t* b = src.blob(l, e);
+        return b != nullptr && !std::memcmp(b, T(l, e).data(), bytes);
+    };
+    // one cross-layer exchange: `in` (layer li) takes the VRAM slot `slot` that `out` (layer lo) leaves
+    auto exchange = [&](int li, int ei, int lo, int eo, int slot, int q) {
+        uint8_t* ev = src.exchange_buffer(q, lo);
+        require(ev != nullptr, "no exchange buffer");
+        require(cudaMemcpy(ev, cache.device_slot(slot), bytes, cudaMemcpyDeviceToHost) == cudaSuccess, "D2H eviction failed");
+        require(!std::memcmp(ev, T(lo, eo).data(), bytes), "the slot did not hold the victim");
+        require(src.stage_exchange(li, ei, lo, eo, q), "cross-layer stage rejected");
+        require(holds(lo, eo), "staged override wrong");
+        require(cache.fill_slot_blocking(slot, src.blob(li, ei), err), err);
+        require(src.commit_exchanges() == 1, "commit count wrong");
+        require(src.has_resident(lo, eo) && !src.has_resident(li, ei), "residency wrong after a cross-layer commit");
+        require(holds(lo, eo) && holds(li, ei), "bytes wrong after a cross-layer commit");
+        require(src.copy_blob(lo, eo, actual.data()) && actual == T(lo, eo), "copy_blob mismatch");
+        require(!src.transient(lo, eo), "resident became transient");
+        require(cache.verify_slot(slot, T(li, ei).data(), err), err);
+        if (pin) {
+            require(src.pinned(lo, eo) && src.device_alias(lo, eo), "mapping lost");
+            require(cudaMemcpy(actual.data(), src.device_alias(lo, eo), bytes, cudaMemcpyDeviceToHost) == cudaSuccess,
+                    "device alias read failed");
+            require(actual == T(lo, eo), "CUDA alias points at a stale expert");
+        }
+    };
+    // refusals: a layer out of range, an `out` the RAM already holds, an `in` it does not, a duplicate
+    require(!src.stage_exchange(2, 0, 0, 2, 0) && !src.stage_exchange(1, 0, -1, 2, 0), "a layer out of range accepted");
+    require(!src.stage_exchange(1, 0, 0, 1, 0), "an out the RAM holds accepted");
+    require(!src.stage_exchange(1, 4, 0, 2, 0), "an in the RAM does not hold accepted");
+    require(src.stage_exchange(1, 0, 0, 2, 0), "stage rejected");
+    require(!src.stage_exchange(1, 0, 0, 2, 1), "duplicate stage accepted");
+    require(cudaMemcpy(src.exchange_buffer(0, 0), cache.device_slot(0), bytes, cudaMemcpyDeviceToHost) == cudaSuccess, "D2H");
+    require(cache.fill_slot_blocking(0, src.blob(1, 0), err), err);
+    require(src.commit_exchanges() == 1 && src.has_resident(0, 2) && !src.has_resident(1, 0), "commit after refusals wrong");
+    require(holds(0, 2) && holds(1, 0), "bytes after the first exchange wrong");
+    // ... then round trips in both directions (slot 0 holds (1,0), slot 1 holds (1,3) at the top of each round); the
+    // experts that stay in RAM or on the file tier never change
+    for (int round = 0; round < 8; ++round) {
+        exchange(0, 0, 1, 3, 1, 0);   // layer 0's expert takes the slot layer 1's leaves
+        exchange(1, 3, 0, 0, 1, 1);   // and back
+        exchange(0, 2, 1, 0, 0, 0);   // layer 0's expert replaces layer 1's in slot 0
+        exchange(1, 0, 0, 2, 0, 1);   // and back
+        require(holds(0, 1) && holds(1, 1) && !src.has_resident(0, 4) && holds(0, 4) && holds(1, 4), "another expert changed");
+    }
+    require(src.exchanges() == 1 + 8 * 4, "exchange accounting wrong");
+    std::cout << "cross-layer exchange: rotate=" << rotate << " pinned=" << pin << " exchanges=" << src.exchanges()
+              << " exact_bytes=PASS\n";
+    src.close();
+}
+
 // STRATA_RAM_ADAPT: an expert read from the file takes the RAM place of another of its layer.
 void test_replace_resident(bool pin) {
     using namespace strata::core;
@@ -1009,6 +1101,9 @@ int main(int argc, char** argv) {
             test_foresight_exchange(true);
             test_replace_resident(true);
             test_replace_resident(false);
+            test_cross_layer_exchange(false, true);
+            test_cross_layer_exchange(true, true);
+            test_cross_layer_exchange(false, false);
         }
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
