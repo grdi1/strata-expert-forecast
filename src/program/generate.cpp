@@ -24,6 +24,11 @@
 #include "strata/core/secc_trace.hpp"      // --dump-routing: the per-window sidecar; STRATA_SECC_PROF timers
 #include "strata/core/secc_hidden.hpp"     // --dump-hidden: the .hidden stream and its capture buffers
 #include "strata/core/secc_dump_path.hpp"  // --dump-per-boot: one set of dump files per engine start
+#include "strata/core/secc_m6.hpp"         // --secc-m6: the forecaster's file format, configuration and CPU reference
+#include "strata/core/secc_m6_engine.hpp"  // ... its host-side helpers and the round log
+#if STRATA_SECC_M6
+#include "strata/core/secc_m6_cuda.hpp"    // ... and the CUDA forecaster, in CUDA builds only (see m6cuda below)
+#endif
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
@@ -515,6 +520,28 @@ struct Options {
     /// --dump-per-boot: give this engine start its own dump files (secc_dump_path.hpp).  Without it a restart that
     /// reuses the same --dump-routing PATH truncates the earlier trace and its sidecars.
     bool dump_per_boot = false;
+    /// The learned expert forecaster beside the asynchronous adaptive tier (docs/EXPERT_FORECAST.md; the terms are
+    /// defined in secc_m6.hpp).  With no --secc-m6, or --secc-m6-mode off, nothing is allocated, no CUDA call is made and
+    /// no file is opened.  Any failure at start prints one line and runs without it; it never stops the engine.
+    std::string secc_m6;                 ///< --secc-m6 PATH: the SECCF2 model file
+    std::string secc_m6_mode = "off";    ///< --secc-m6-mode off|shadow|apply (shadow: log only; apply: it picks the swaps)
+    int secc_m6_device = 0;              ///< --secc-m6-device N: the CUDA device index, as the engine numbers them
+    int secc_m6_warmup = 256;            ///< --secc-m6-warmup N: windows after a start before it may decide (apply)
+    std::string secc_m6_log;             ///< --secc-m6-log PATH; empty = <dump-routing>.m6 with --dump-routing, else no log
+    /// --secc-m6-budget N: the most swaps the forecaster may ask for in one round.  0 (the default) = the tier's own cap,
+    /// min(--adapt-swaps, 96).  Above that cap, apply mode in the resident RAM mode reserves N exchange buffers (and the
+    /// tier's own bounce buffers after them) instead of twice the cap; the tier's own choice (warm-up, fallback, shadow)
+    /// keeps its cap either way.
+    int secc_m6_budget = 0;
+    /// --secc-m6-r2 IN,OUT: weights of F[R2] (the forecast of windows t+2..t+4) in the value of a candidate, a
+    /// non-resident pair: V_in = c*((F[R3] + w*F[R4]) + IN*F[R2]), and of a victim, a resident pair (V_out, with OUT).
+    /// 0,0 (the default) leaves R2 out of the value.  The model file and the round log do not depend on them.
+    float secc_m6_r2_in = 0.f, secc_m6_r2_out = 0.f;
+    /// --secc-m6-pairing layer|card: which pairs the forecaster's rounds exchange.  layer (the default) = a candidate
+    /// replaces a victim of its own layer, as the tier's own rule does.  card = any non-resident pair of a card replaces
+    /// any resident pair of the same card and expert blob size (slots move between layers).  Apply mode only (otherwise
+    /// one line at start, and layer pairing stays).
+    std::string secc_m6_pairing = "layer";
     bool no_capture = false;          // run the layers directly instead of replaying graphs
     bool no_pool = false;             // skip the CPU expert pool: the GPU-only floor
     bool sync_every_layer = false;
@@ -908,6 +935,33 @@ void usage() {
                  "                       X.boot-YYYYmmdd-HHMMSS.routing (the .windows/.hidden sidecars follow),\n"
                  "                       so a restart on the same PATH keeps the earlier files instead of\n"
                  "                       truncating them (needs --dump-routing)\n"
+                 "  --secc-m6 PATH       the learned expert forecaster (a SECCF2 file; docs/EXPERT_FORECAST.md) beside the\n"
+                 "                       asynchronous adaptive tier.  Needs --serve, serial verify windows and\n"
+                 "                       --adapt-async 1; anything missing prints one line and runs without it.\n"
+                 "  --secc-m6-mode MODE  off (default: nothing is allocated, no CUDA call, no file) | shadow (it forecasts\n"
+                 "                       and the round is logged, the tier's own swaps still run) | apply (it picks the\n"
+                 "                       round's swaps; the tier's own choice stands for the first --secc-m6-warmup\n"
+                 "                       windows, after a device error, or when a round never ran).  Not bit-exact run to\n"
+                 "                       run, like the tier itself.\n"
+                 "  --secc-m6-device N   the CUDA device it runs on, as the engine numbers them (default 0)\n"
+                 "  --secc-m6-warmup N   windows after a start before it may decide in apply mode (default 256: its\n"
+                 "                       moving averages need history)\n"
+                 "  --secc-m6-budget N   its swaps per adaptive round (default: the tier's own cap, min(--adapt-swaps,\n"
+                 "                       96)).  In apply mode with the resident RAM mode a cap above that reserves N\n"
+                 "                       page-locked exchange buffers of the largest expert blob each, plus the tier's\n"
+                 "                       own bounce buffers.  The tier's own choice keeps its cap.\n"
+                 "  --secc-m6-r2 IN,OUT  weights of the near forecast R2 (windows t+2..t+4) in the value of a swap\n"
+                 "                       candidate (IN) and of a victim (OUT): V = c*((F[R3] + w*F[R4]) + r2*F[R2]).\n"
+                 "                       Two floats >= 0, default 0,0 = R2 unused\n"
+                 "  --secc-m6-pairing P  layer (default) or card: which pairs its rounds exchange.  layer = a candidate\n"
+                 "                       replaces a victim of its own layer (the tier's rule); card = any non-resident\n"
+                 "                       expert of a card replaces any resident one of the same card (slots move between\n"
+                 "                       the card's layers) of the same expert blob size (a mixed-quant pack pairs\n"
+                 "                       within each size).  Apply mode only\n"
+                 "  --secc-m6-log PATH   one binary record per adaptive round: the tier's own swaps and the forecaster's\n"
+                 "                       (format: secc_m6_engine.hpp).  Default: <dump-routing>.m6 when --dump-routing is\n"
+                 "                       given, else no log.  In shadow every 100th round also writes its logits to\n"
+                 "                       PATH.logits for an offline check.\n"
                  "  --no-capture         run the layers directly instead of replaying graphs\n"
                  "  --shared-late        A/B: shared expert after the CPU pool (default: overlapped with it)\n"
                  "  --keep-canonical     A/B: also load canonical copies of natively served tensors (more VRAM)\n"
@@ -1151,7 +1205,157 @@ struct Drive {
     /// needs no locking.  `d.layers` is the CURRENT layer on entry (the adapter increments it as it walks the
     /// blob), which is why the layer index comes from there rather than from a counter of our own.
     std::FILE* routing = nullptr;
+    /// --secc-m6: the window's used set is collected here, because this is where a verify window's routed ids are all
+    /// present (every row, rejected drafts included - what the routing dump records).  Null unless the forecaster is on.
+    strata::core::M6WindowCapture* m6_cap = nullptr;
 };
+
+/// Everything --secc-m6 keeps between the flags and a round, in one place.  Host types only, so this compiles in a build
+/// without the CUDA library; every call into that library goes through `m6cuda` below.
+///
+/// Threads (the adaptive tier's own state machine is unchanged by all of this):
+///   * the decode thread - capture.begin() when a window opens; capture.finish(), the fp16 rounding and push_window when
+///     it commits (host work only: no CUDA call, no wait); launch_round when a round starts.
+///   * the tier's job thread - take_swaps, in apply mode only, where waiting is allowed (shadow never waits).
+///   * with STRATA_M6_PICK_AHEAD, a thread of the forecaster's own runs launch_round and take_swaps instead (M6Ahead).
+/// These never overlap: the tier cannot start round N+1 before round N's job is done, so a round's result is always
+/// collected before the next one is launched.  The round log has one writer per run - the decode thread in shadow (it
+/// writes a round's record when its result arrives), the thread that makes the round's choice in apply - so its FILE*
+/// needs no lock.
+struct M6Engine {
+    bool on = false;                                   // a mode is on, the model loaded and every check passed
+    strata::core::M6Mode mode = strata::core::M6Mode::kOff;
+    int dev_index = 0;                                 // --secc-m6-device
+    int warmup = 256;                                  // --secc-m6-warmup
+    int budget = 96;                                   // the round cap given to the controller (the tier's, or --secc-m6-budget)
+    float r2_in = 0.f, r2_out = 0.f;                   // --secc-m6-r2: F[R2] weights for candidates / victims (0,0 = R2 unused)
+    strata::core::M6Pairing pairing = strata::core::M6Pairing::kLayer;   // --secc-m6-pairing (card: set at the last startup check)
+    std::vector<strata::core::M6Card> cards;           // ... the layers each card runs, card pairing only
+    std::shared_ptr<strata::core::M6Device> dev;       // null unless this build has it and create() worked
+    std::unique_ptr<strata::core::M6Model> model;
+
+    strata::core::M6WindowCapture cap;                 ///< the window's used set (decode thread)
+    strata::core::M6RequestTracker req;                ///< new_request / since (decode thread)
+    std::vector<uint16_t> ctx_f16;                     ///< the rounded final hidden, reused per window
+    std::vector<uint8_t> res;                          ///< [n_layers*n_expert] residency at a round start
+    strata::core::M6RoundLog log;                      ///< --secc-m6-log PATH
+    strata::core::M6LogitsLog llog;                    ///< ... .logits (shadow, every 100th round)
+    strata::core::M6Stats stats;
+
+    // shadow: the round whose record is still pending, because its result only exists one round later
+    bool pend_valid = false;
+    int64_t pend_round = 0, pend_win = 0;
+    bool pend_launched = false;   ///< ... and whether that round really ran on the GPU (then its swaps can be collected)
+    strata::core::M6Fallback pend_fallback = strata::core::M6Fallback::kNone;   ///< why it did not DECIDE (warm-up: it ran anyway)
+    std::vector<strata::core::M6SwapRec> pend_prod;
+
+    /// The engine's verify-window index at the last commit boundary.  Set by the decode thread where `wi` exists (the
+    /// serve loop's own counter is declared BELOW adapt_tick, so a round cannot read it there), read at a round start -
+    /// always the same thread, which is why one int64 is enough.
+    int64_t last_win = -1;
+
+    // apply: why M6's list does not decide THIS round, read by the tier's choice on the job thread.  kNone = it
+    // decides.  A warm-up round is launched and logged but must not decide, so its reason here is kWarmup.
+    strata::core::M6Fallback apply_reason = strata::core::M6Fallback::kNone;
+    bool err_said = false;                             // the "M6 stopped" line is said once, not per round
+
+    /// The draft input (a model with the draft option): what the engine knows about the window it is about to verify, staged by
+    /// the serial decode loop right before its adapt_tick (the drafts of that window exist by then: the drafter ran
+    /// at the end of the previous iteration and synchronized) and cleared right after it, so a round launched from
+    /// anywhere else reads "no next window".  `draft.states` points into the drafter's mapped pinned capture buffer
+    /// (hid_cap.h_mtp); launch_round copies the rows it needs into the round's packet before it returns.
+    bool draft_on = false;
+    strata::core::M6DraftIn draft;
+    int64_t draft_staged = 0, draft_hn = 0, draft_nd = 0;   ///< tick-time counts: staged / with a next window / drafts
+    int64_t draft_round_hn = 0, draft_round_nd = 0;         ///< launched rounds that had a next window / its drafts
+
+    /// The controller scalars travel with the model (--secc-m6 has no flags for them).
+    float ctrl_w() const { return model ? model->cfg.ctrl_w : 0.f; }
+    float ctrl_theta() const { return model ? model->cfg.ctrl_theta : 0.f; }
+    float ctrl_c() const { return model ? model->cfg.ctrl_c : 0.f; }
+};
+
+/// Every call the engine makes into the CUDA forecaster.  Two definitions, chosen by STRATA_SECC_M6 (CMake sets it on
+/// the `strata` target in CUDA builds): the second is all no-ops, so a build without secc_m6_cuda links nothing
+/// from it and the flags are refused at start (kM6Built).  Every call restores the caller thread's current CUDA
+/// device: M6Device selects its own internally, and the tier's steps around these calls assume the device they
+/// were running on is still current when they return.
+namespace m6cuda {
+
+#if STRATA_SECC_M6
+
+static inline bool create(M6Engine& e, std::string& err) {
+    const strata::core::OnDevice guard(e.dev_index);   // M6Device::create cudaSetDevice()s; restore ours after
+    std::string merr;
+    auto d = strata::core::M6Device::create(*e.model, e.dev_index, merr);
+    if (!d) { err = merr; return false; }
+    e.dev = std::shared_ptr<strata::core::M6Device>(std::move(d));
+    return true;
+}
+
+/// Per window: HOST ONLY by contract (secc_m6_cuda.hpp), so no device guard and no CUDA call.
+static inline void push_window(M6Engine& e, const int32_t* ids, int n_ids, const uint8_t* counts, int T,
+                               bool new_request, const uint16_t* ctx) {
+    if (e.dev) e.dev->push_window(ids, n_ids, counts, T, new_request, ctx);
+}
+
+static inline void launch_round(M6Engine& e, const uint8_t* res, int budget) {
+    if (!e.dev) return;
+    const strata::core::OnDevice guard(e.dev_index);
+    // the staged draft inputs (has_next false unless the decode loop staged them for this tick); null for a model
+    // without the draft option
+    if (e.draft_on && e.draft.has_next) { ++e.draft_round_hn; e.draft_round_nd += e.draft.states ? e.draft.nd : 0; }
+    e.dev->launch_round(res, e.ctrl_w(), e.ctrl_theta(), e.ctrl_c(), budget, e.draft_on ? &e.draft : nullptr,
+                        e.r2_in, e.r2_out);
+}
+
+/// cudaEventQuery on the LAST launched round (never blocks).  The engine polls this before collecting, so a round
+/// that is not in yet is recorded as "not ready" and its late result can never be mistaken for the next one's.
+static inline bool ready(M6Engine& e) {
+    if (!e.dev) return false;
+    const strata::core::OnDevice guard(e.dev_index);
+    return e.dev->round_ready();
+}
+
+static inline bool take_swaps(M6Engine& e, std::vector<strata::core::M6Swap>& out, bool wait) {
+    if (!e.dev) return false;
+    const strata::core::OnDevice guard(e.dev_index);
+    return e.dev->take_swaps(out, wait);
+}
+
+/// The split of the last take_swaps() that collected: GPU forecast wait / host selection.
+static inline void take_timings(M6Engine& e, double& wait_ms, double& select_ms) {
+    if (!e.dev) { wait_ms = select_ms = 0.0; return; }
+    const strata::core::OnDevice guard(e.dev_index);
+    e.dev->take_timings(wait_ms, select_ms);
+}
+
+static inline void debug_logits(M6Engine& e, std::vector<float>& out) {
+    if (!e.dev) return;
+    const strata::core::OnDevice guard(e.dev_index);
+    e.dev->debug_logits(out);
+}
+
+static inline std::string last_error(const M6Engine& e) { return e.dev ? e.dev->last_error() : std::string(); }
+
+/// --secc-m6-pairing card: the device's selection pairs across the layers of each card (before the first round).
+static inline void set_pairing(M6Engine& e) { if (e.dev) e.dev->set_pairing(e.pairing, e.cards); }
+
+#else   // no CUDA M6 library in this build: the calls exist so the code above compiles, and do nothing
+
+static inline bool create(M6Engine&, std::string& err) { err = "not available in this build"; return false; }
+static inline void push_window(M6Engine&, const int32_t*, int, const uint8_t*, int, bool, const uint16_t*) {}
+static inline void launch_round(M6Engine&, const uint8_t*, int) {}
+static inline bool ready(M6Engine&) { return false; }
+static inline bool take_swaps(M6Engine&, std::vector<strata::core::M6Swap>&, bool) { return false; }
+static inline void take_timings(M6Engine&, double& wait_ms, double& select_ms) { wait_ms = select_ms = 0.0; }
+static inline void debug_logits(M6Engine&, std::vector<float>&) {}
+static inline std::string last_error(const M6Engine&) { return std::string(); }
+static inline void set_pairing(M6Engine&) {}
+
+#endif
+
+}   // namespace m6cuda
 
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
                 float* out) {
@@ -1204,6 +1408,7 @@ void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t 
             std::fwrite(one, sizeof(float), (size_t) k, t->routing);
         }
     }
+    if (t->m6_cap != nullptr) t->m6_cap->layer(layer, n_tok, k, ids);   // --secc-m6: the same rows, as its used set
 }
 
 /// Layer split: every verify stage shares one Drive (its counters, usage and failure flags); the GPU plan, the expert
@@ -2499,6 +2704,58 @@ int main(int argc, char** argv) {
         else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
         else if (a == "--dump-hidden") o.dump_hidden = true;
         else if (a == "--dump-per-boot") o.dump_per_boot = true;
+        else if (a == "--secc-m6") o.secc_m6 = next("--secc-m6");
+        else if (a == "--secc-m6-mode") {
+            o.secc_m6_mode = next("--secc-m6-mode");
+            if (o.secc_m6_mode != "off" && o.secc_m6_mode != "shadow" && o.secc_m6_mode != "apply") {
+                std::fprintf(stderr, "strata generate: --secc-m6-mode wants off|shadow|apply (got '%s')\n",
+                             o.secc_m6_mode.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--secc-m6-device") {
+            o.secc_m6_device = std::atoi(next("--secc-m6-device"));
+            if (o.secc_m6_device < 0) {
+                std::fprintf(stderr, "strata generate: --secc-m6-device wants a CUDA device index >= 0\n");
+                return 2;
+            }
+        }
+        else if (a == "--secc-m6-warmup") {
+            o.secc_m6_warmup = std::atoi(next("--secc-m6-warmup"));
+            if (o.secc_m6_warmup < 0) {
+                std::fprintf(stderr, "strata generate: --secc-m6-warmup wants a window count >= 0\n");
+                return 2;
+            }
+        }
+        else if (a == "--secc-m6-log") o.secc_m6_log = next("--secc-m6-log");
+        else if (a == "--secc-m6-budget") {
+            o.secc_m6_budget = std::atoi(next("--secc-m6-budget"));
+            if (o.secc_m6_budget < 1 || o.secc_m6_budget > 24576) {
+                std::fprintf(stderr, "strata generate: --secc-m6-budget wants a swap count in 1..24576 (got %d)\n",
+                             o.secc_m6_budget);
+                return 2;
+            }
+        }
+        else if (a == "--secc-m6-r2") {
+            const char* v = next("--secc-m6-r2");
+            char* e1 = nullptr; char* e2 = nullptr;
+            const float rin = std::strtof(v, &e1);
+            const float rout = (e1 != v && *e1 == ',') ? std::strtof(e1 + 1, &e2) : 0.f;
+            if (e1 == v || *e1 != ',' || e2 == e1 + 1 || *e2 != '\0' || !(rin >= 0.f) || !(rout >= 0.f) ||
+                !std::isfinite(rin) || !std::isfinite(rout)) {
+                std::fprintf(stderr, "strata generate: --secc-m6-r2 wants IN,OUT, two non-negative numbers (got '%s')\n", v);
+                return 2;
+            }
+            o.secc_m6_r2_in = rin; o.secc_m6_r2_out = rout;
+        }
+        else if (a == "--secc-m6-pairing") {
+            o.secc_m6_pairing = next("--secc-m6-pairing");
+            if (o.secc_m6_pairing != "layer" && o.secc_m6_pairing != "card") {
+                std::fprintf(stderr, "strata generate: --secc-m6-pairing wants layer or card (got '%s')\n",
+                             o.secc_m6_pairing.c_str());
+                return 2;
+            }
+        }
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
@@ -3087,6 +3344,23 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --dump-hidden is off: it needs serial verify windows\n"
                                  "                     (--pipeline-windows 2 and --batch share one stream's rows)\n");
             return 2;
+        }
+    }
+    // --secc-m6: everything that can be decided before the model loads.  The rule for every failure, here and later, is
+    // the same: say one clear line and run without the forecaster - the engine never stops because of it.
+    if (o.secc_m6_mode != "off") {
+        std::string why;
+        if (o.secc_m6.empty()) why = "--secc-m6 PATH is missing";
+        else if (!strata::core::kM6Built) why = "not available in this build: it needs the CUDA M6 library";
+        else if (!o.serve) why = "it forecasts in the --serve decode loop only";
+        else if (o.pipeline_windows >= 2 || o.batch > 0)
+            why = "it needs serial verify windows (--pipeline-windows 2 and --batch share one stream's rows)";
+        else if (o.no_pool) why = "it reads the window's routing through the expert pool (--no-pool has none)";
+        else if (o.adapt_async_given != 1) why = "it needs the asynchronous adaptive tier (--adapt-async 1)";
+        if (!why.empty()) {
+            std::fprintf(stderr, "strata generate: SECC M6 off (--secc-m6-mode %s -> off): %s\n",
+                         o.secc_m6_mode.c_str(), why.c_str());
+            o.secc_m6_mode = "off";
         }
     }
     bool split_own_auto = false;   // #340: the split keeps own prompt buffers by its rule (not --no-prefill-borrow)
@@ -6985,6 +7259,54 @@ int main(int argc, char** argv) {
     // node, no work per window.
     std::unique_ptr<strata::core::SeccHiddenSink> hid_sink;
     strata::core::SeccHiddenCapture hid_cap;
+    // ---- --secc-m6: the learned expert forecaster ------------------------------------------------------
+    // The model, its shape checks and the CUDA device are settled here because a mode that is on also arms the
+    // hidden-state capture below, which must exist before the verify graphs are recorded.  Every failure says one
+    // clear line and leaves it off.  What cannot be decided here - whether the asynchronous adaptive tier really came
+    // up, and the round's swap cap - is finished below the tier's setup, in --serve.
+    M6Engine m6;
+    bool m6_armed = false;   // loaded, device created, capture wanted: attach the h_final buffers to the graphs
+    if (o.secc_m6_mode != "off") {
+        std::string err;
+        auto m6_off = [&](const std::string& why) {
+            std::fprintf(stderr, "strata generate: SECC M6 off (--secc-m6-mode %s -> off): %s\n",
+                         o.secc_m6_mode.c_str(), why.c_str());
+            o.secc_m6_mode = "off";
+            m6.dev.reset();      // (M6Engine holds FILE*s, so it is never assigned; release what was made)
+            m6.model.reset();
+            m6.draft_on = false;
+            m6_armed = false;
+        };
+        m6.mode = o.secc_m6_mode == "apply" ? strata::core::M6Mode::kApply : strata::core::M6Mode::kShadow;
+        m6.dev_index = o.secc_m6_device;
+        m6.warmup = o.secc_m6_warmup;
+        m6.model = std::make_unique<strata::core::M6Model>();
+        const strata::core::M6Status lst =
+            strata::core::load_seccf2(o.secc_m6, {strata::core::kM6FeatureContractImplemented}, *m6.model, err);
+        if (lst != strata::core::M6Status::kOk) {
+            m6_off(std::string(strata::core::m6_status_name(lst)) + ": " + err + " (this build implements feature_contract " +
+                   std::to_string(strata::core::kM6FeatureContractImplemented) + ")");
+        } else if (m6.model->cfg.n_layers != (int32_t) g.n_layers || m6.model->cfg.n_expert != (int32_t) g.n_expert) {
+            m6_off("the file is for " + std::to_string(m6.model->cfg.n_layers) + " layers x " +
+                   std::to_string(m6.model->cfg.n_expert) + " experts, this model has " +
+                   std::to_string(g.n_layers) + " x " + std::to_string(g.n_expert));
+        } else if (m6.model->cfg.ctx_dim != (int32_t) g.n_embd) {
+            m6_off("its context vector is " + std::to_string(m6.model->cfg.ctx_dim) + " wide, this model's final hidden is " +
+                   std::to_string(g.n_embd));
+        } else if (m6.model->cfg.draft && m6.model->cfg.draft_state_dim != (int32_t) g.n_embd) {
+            // the draft input reads the drafter's MTP chain states, which are as wide as the model (hid_cap.mtp_hidden below)
+            m6_off("its draft input reads " + std::to_string(m6.model->cfg.draft_state_dim) +
+                   "-wide MTP states, this model's MTP hidden is " + std::to_string(g.n_embd));
+        } else if (!m6cuda::create(m6, err)) {
+            m6_off("CUDA device " + std::to_string(o.secc_m6_device) + ": " + err);
+        } else {
+            m6.cap.init((int32_t) g.n_layers, (int32_t) g.n_expert, std::max(8, o.spec), (int32_t) K);
+            m6.ctx_f16.resize((size_t) m6.model->cfg.ctx_dim);   // one allocation, reused by every window
+            m6.res.assign((size_t) m6.model->cfg.n_pairs(), (uint8_t) 0);
+            m6.draft_on = m6.model->cfg.draft;   // the capture below also keeps the drafter's MTP states
+            m6_armed = true;
+        }
+    }
     bool hid_prev_valid = false;
     int64_t hid_prev_end = -1;
     std::vector<float> hid_prev_final;
@@ -7023,37 +7345,70 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        if (o.dump_hidden) {   // (validated at startup)
+        if (o.dump_hidden || m6_armed) {   // --dump-hidden (validated at startup), or --secc-m6 needing the final hidden
             hid_cap.max_rows = std::max(8, o.spec);
             hid_cap.n_layers = (int32_t) g.n_layers;
             hid_cap.n_expert = (int32_t) g.n_expert;
             hid_cap.topk = 32;
             hid_cap.d_model = g.n_embd;
             hid_cap.mtp_hidden = g.n_embd;   // the MTP's final mixer row has the model width (sample_)
+            // The forecaster reads only h_final (its context is the last accepted row's final hidden).  Without
+            // --dump-hidden the top-32 and MTP buffers are not allocated, so the verify graph records no router dump
+            // (verify.cpp gates on d_top_id) and the drafter no MTP copy (mtp.cpp gates on h_mtp): a run that only
+            // forecasts does not pay for a trace.
+            const bool want_top = o.dump_hidden;
+            // With the model's draft option the drafter's MTP chain states are an input of their own, so h_mtp is
+            // allocated without the router dump: the drafter's graphs then record the same copy per draft that
+            // --dump-hidden records.
+            const bool want_mtp = want_top || (m6_armed && m6.draft_on);
             const size_t top_n = (size_t) hid_cap.max_rows * hid_cap.n_layers * hid_cap.topk;
-            const unsigned fl = cudaHostAllocMapped | cudaHostAllocPortable;
-            if (cudaHostAlloc((void**) &hid_cap.h_final, (size_t) hid_cap.max_rows * hid_cap.d_model * sizeof(float), fl) != cudaSuccess ||
-                cudaHostAlloc((void**) &hid_cap.h_top_id, top_n * sizeof(uint16_t), fl) != cudaSuccess ||
-                cudaHostAlloc((void**) &hid_cap.h_top_val, top_n * sizeof(uint16_t), fl) != cudaSuccess ||
-                cudaHostAlloc((void**) &hid_cap.h_mtp, (size_t) hid_cap.max_rows * hid_cap.mtp_hidden * sizeof(float), fl) != cudaSuccess ||
-                cudaHostGetDevicePointer((void**) &hid_cap.d_top_id, hid_cap.h_top_id, 0) != cudaSuccess ||
-                cudaHostGetDevicePointer((void**) &hid_cap.d_top_val, hid_cap.h_top_val, 0) != cudaSuccess) {
-                std::fprintf(stderr, "strata generate: --dump-hidden: the pinned capture buffers failed to allocate\n");
-                return 1;
+            bool alloc_ok =
+                cudaHostAlloc((void**) &hid_cap.h_final, (size_t) hid_cap.max_rows * hid_cap.d_model * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess;
+            if (alloc_ok && want_top)
+                alloc_ok =
+                    cudaHostAlloc((void**) &hid_cap.h_top_id, top_n * sizeof(uint16_t), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                    cudaHostAlloc((void**) &hid_cap.h_top_val, top_n * sizeof(uint16_t), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess;
+            if (alloc_ok && want_mtp)
+                alloc_ok =
+                    cudaHostAlloc((void**) &hid_cap.h_mtp, (size_t) hid_cap.max_rows * hid_cap.mtp_hidden * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess;
+            if (alloc_ok && want_top &&
+                (cudaHostGetDevicePointer((void**) &hid_cap.d_top_id, hid_cap.h_top_id, 0) != cudaSuccess ||
+                 cudaHostGetDevicePointer((void**) &hid_cap.d_top_val, hid_cap.h_top_val, 0) != cudaSuccess))
+                alloc_ok = false;
+            if (!alloc_ok) {
+                if (o.dump_hidden) {   // without its buffers it would write a broken stream
+                    std::fprintf(stderr, "strata generate: --dump-hidden: the pinned capture buffers failed to allocate\n");
+                    return 1;
+                }
+                std::fprintf(stderr, "strata generate: SECC M6 off (--secc-m6-mode %s -> off): the pinned hidden "
+                                     "capture buffers failed to allocate\n", o.secc_m6_mode.c_str());
+                m6_armed = false;
+                o.secc_m6_mode = "off";
+                m6.dev.reset();
+                m6.model.reset();
+                m6.draft_on = false;
+            } else if (want_top) {
+                std::memset(hid_cap.h_top_id, 0, top_n * sizeof(uint16_t));
+                std::memset(hid_cap.h_top_val, 0, top_n * sizeof(uint16_t));
+                hid_sink = std::make_unique<strata::core::SeccHiddenSink>();
+                std::string herr;
+                if (!hid_sink->open(o.dump_routing + ".hidden", hid_cap.n_layers, hid_cap.n_expert, hid_cap.d_model,
+                                    hid_cap.mtp_hidden, hid_cap.topk, herr)) {
+                    std::fprintf(stderr, "strata generate: %s\n", herr.c_str());
+                    return 1;
+                }
+                std::fprintf(stderr, "strata generate: --dump-hidden on: %s.hidden (top-32 router logits per row "
+                                     "per layer, MTP hidden per draft, last accepted final hidden; ~%lld B/row)\n",
+                             o.dump_routing.c_str(),
+                             (long long) (6 + 2 * hid_cap.mtp_hidden + 4ll * hid_cap.n_layers * hid_cap.topk));
+            } else {   // --secc-m6 only: the final hidden, nothing else, and no .hidden file
+                std::fprintf(stderr, "strata generate: SECC M6: the verify window's final hidden is captured to host "
+                                     "memory for the forecaster (no .hidden file: pass --dump-hidden for that)\n");
+                if (want_mtp)
+                    std::fprintf(stderr, "strata generate: SECC M6 (draft input): the MTP drafter's chain state of every "
+                                         "draft is captured too (%lld B per draft, in its graphs)\n",
+                                 (long long) (hid_cap.mtp_hidden * (int64_t) sizeof(float)));
             }
-            std::memset(hid_cap.h_top_id, 0, top_n * sizeof(uint16_t));
-            std::memset(hid_cap.h_top_val, 0, top_n * sizeof(uint16_t));
-            hid_sink = std::make_unique<strata::core::SeccHiddenSink>();
-            std::string herr;
-            if (!hid_sink->open(o.dump_routing + ".hidden", hid_cap.n_layers, hid_cap.n_expert, hid_cap.d_model,
-                                hid_cap.mtp_hidden, hid_cap.topk, herr)) {
-                std::fprintf(stderr, "strata generate: %s\n", herr.c_str());
-                return 1;
-            }
-            std::fprintf(stderr, "strata generate: --dump-hidden on: %s.hidden (top-32 router logits per row "
-                                 "per layer, MTP hidden per draft, last accepted final hidden; ~%lld B/row)\n",
-                         o.dump_routing.c_str(),
-                         (long long) (6 + 2 * hid_cap.mtp_hidden + 4ll * hid_cap.n_layers * hid_cap.topk));
         }
     }
     strata::core::PoolFn pool_fn = o.no_pool ? nullptr : &drive_pool;
@@ -8250,6 +8605,16 @@ int main(int argc, char** argv) {
                         : nullptr;
         if (why != nullptr) adapt_async_off(why);
     }
+    // --secc-m6: the tier it decides for was just turned off.  Said here rather than in --serve because from this point
+    // on the verify graphs are recorded, and an armed capture would sit in them for nothing.
+    if (m6_armed && !o.adapt_async) {
+        std::fprintf(stderr, "strata generate: SECC M6 off (--secc-m6-mode %s -> off): the asynchronous adaptive tier "
+                             "is off, and M6 decides for its rounds\n", o.secc_m6_mode.c_str());
+        m6_armed = false;
+        o.secc_m6_mode = "off";
+        m6.dev.reset();
+        m6.model.reset();
+    }
     // #340 / STRATA_SPLIT_RING: a layer split's streamed-ring override, decided from the stage caches' residency.  It
     // has to be in place BEFORE the split's lend regions are sized (Prefill::bytes_needed counts the ring): they were
     // sized with the default ring and the override applied afterwards, so a ring of 384 borrowed 5396 slots and the RAM
@@ -8408,9 +8773,29 @@ int main(int argc, char** argv) {
         if (resident_ok) {
             // --adapt-async: twice the exchange buffers - the second half bounces the copies in whose source is not
             // page-locked (an asynchronous copy instead of the driver's staged, synchronous one)
-            if (o.adapt_async && !src.reserve_exchanges(2 * std::min<int64_t>(o.adapt_swaps, 96), err,
-                                                        std::min<int64_t>(o.adapt_swaps, 96)))
+            // --secc-m6-budget N above the tier's cap (apply mode): N exchange buffers (one per swap the forecaster may
+            // ask for in a round) and the tier's own cap of bounce buffers after them, instead of twice the cap.
+            const int64_t a_def_cap = std::min<int64_t>(o.adapt_swaps, 96);
+            const int64_t m6_xcap = m6_armed && m6.mode == strata::core::M6Mode::kApply &&
+                                            (int64_t) o.secc_m6_budget > a_def_cap
+                                        ? (int64_t) o.secc_m6_budget
+                                        : a_def_cap;
+            if (o.adapt_async && m6_xcap > a_def_cap) {
+                uint64_t blob = 0;
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    blob = std::max<uint64_t>(blob, (uint64_t) strata::kernels::cpu::expert_layout().blob_bytes(l));
+                std::fprintf(stderr, "strata generate: SECC M6 --secc-m6-budget %d: %lld exchange + %lld bounce buffers of "
+                                     "%.2f MiB = %.2f GiB page-locked (the tier's own %lld + %lld: %.2f GiB)\n",
+                             o.secc_m6_budget, (long long) m6_xcap, (long long) a_def_cap, (double) blob / 1048576.0,
+                             (double) blob * (double) (m6_xcap + a_def_cap) / 1073741824.0, (long long) a_def_cap,
+                             (long long) a_def_cap, (double) blob * (double) (2 * a_def_cap) / 1073741824.0);
+            }
+            if (o.adapt_async && !src.reserve_exchanges(m6_xcap + a_def_cap, err, a_def_cap))
                 adapt_async_off(err.c_str());
+            if (o.adapt_async && m6_xcap > a_def_cap && !src.exchange_pinned())
+                std::fprintf(stderr, "strata generate: SECC M6: the --secc-m6-budget %d exchange buffers could not be "
+                                     "page-locked (too little RAM?): the asynchronous tier, and with it M6, is off\n",
+                             o.secc_m6_budget);
             // pageable buffers would make every copy of a round synchronous (the driver stages them): that is the
             // blocking tier's cost, so the asynchronous tier is not worth running - said, and the blocking tier stays
             if (o.adapt_async && !src.exchange_pinned())
@@ -9330,9 +9715,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
-        if (hid_sink != nullptr) {   // --dump-hidden: attach to every verifier and the drafter before any window is recorded
-            ver.set_hidden_capture(&hid_cap);    // (the graphs bake the capture in)
-            ver_b.set_hidden_capture(&hid_cap);
+        if (hid_sink != nullptr || m6_armed) {   // --dump-hidden, or --secc-m6 (it needs h_final): attach to every
+            ver.set_hidden_capture(&hid_cap);    // verifier and the drafter before any window is recorded (the graphs
+            ver_b.set_hidden_capture(&hid_cap);  // bake the capture in)
             if (split_same) ver_same.set_hidden_capture(&hid_cap);
             for (auto& usp : stages) {
                 usp->ver.set_hidden_capture(&hid_cap);
@@ -10646,7 +11031,8 @@ int main(int argc, char** argv) {
         // expert is resident (step 3), so no window computes from memory that is changing.  A request starts with the
         // round drained (adapt_tick(true)), before its prompt lends any slot.  Not bit-exact run to run: which window
         // first computes a swapped-in expert on the GPU (which rounds differently from the CPU) depends on when its
-        // copy lands.  `j`: the swap's exchange buffer (its copy back) and bounce buffer (a_cap + j).
+        // copy lands.  `j`: the swap's exchange buffer (its copy back); `b`: its bounce buffer (a_xcap + b; b = j and
+        // a_xcap = a_cap unless --secc-m6-mode apply runs with --secc-m6-budget above the cap).
         // --pipeline-windows 2: the pipelined decode loop has windows in flight on both cards at every tick (window K+1
         // on the first while the last verifies or commits K), each one waiting on this thread at every layer (its
         // doorbell) and planning every layer from the residency table as it is when that layer is served.  There the
@@ -10681,7 +11067,11 @@ int main(int argc, char** argv) {
         // read the expert cache - so a slot whose expert was marked non-resident here may be overwritten right away;
         // and the job thread never touches host_res or drive.d.usage (it works on the snapshots a_usage / a_res).
         // Anything that gives a slot to something else (kvg_ensure's quiesce, a prompt's lend) calls adapt_quiesce first.
-        struct ASwap { int32_t layer, in, out, slot; int home; int64_t j; bool exchange; const uint8_t* from; };
+        // `j`: the swap's exchange buffer (its copy back); `b`: its bounce buffer, a_xcap + b (b = j, but --secc-m6-mode
+        // apply with --secc-m6-budget above the cap hands them out in order, see a_pick; -1 = none).  `layer`: the layer of
+        // `in` (the candidate); `layer_out`: the layer of `out` (the victim, whose slot `in` takes) - the same layer
+        // unless --secc-m6-pairing card is on, where the two are layers of one card
+        struct ASwap { int32_t layer, in, out, slot; int home; int64_t j; bool exchange; const uint8_t* from; int64_t b; int32_t layer_out; };
         struct AHome { strata::core::ExpertCache* cache; cudaStream_t stream; cudaEvent_t ev; int dev; bool used; };
         enum class AState { Idle, Pick, CopyBack, SwapIn, RamFence, Commit };
         AState astate = AState::Idle;
@@ -10690,45 +11080,251 @@ int main(int argc, char** argv) {
         std::vector<int32_t> a_res;
         int64_t a_win = 0, a_last = 0, a_rounds = 0, a_swapped = 0;
         double a_ms = 0;                  // wall time from a round's start to its flip, summed (the "ms/round" stat)
+        // When a round's experts land (counters only, the serial loop): per round that copied anything in, the window ticks
+        // from its start (a_last) to the tick its last batch is marked resident (AState::SwapIn) and to its flip (Commit).
+        // Histogram of the first: 1, 2, 3, 4, 5+ ticks.  One stderr line after the tier's own.
+        int64_t a_land_n = 0, a_land_res_sum = 0, a_land_flip_sum = 0;
+        int64_t a_land_hist[5] = {0, 0, 0, 0, 0};
+        bool a_land_open = false;         // the round in flight has landed its experts and waits for its flip
+        // Where a round's wall time goes (counters only, the serial loop; one stderr line after the landing line).  Per round
+        // that reached its flip: ms from its start (a_t0) to the copies back done (CopyBack), to the last batch resident
+        // (SwapIn) and to the flip (Commit); what the job thread spent on the choice, on the copies back (issue and wait) and
+        // on the RAM moves; and the ticks each step found its work not ready.  The a_rj_* fields are written by the job
+        // thread and read by the decode thread only after the job is idle (a_ready); they are reset when a round starts.
+        int64_t a_st_n = 0, a_st_swaps = 0;
+        double a_st_back = 0, a_st_res = 0, a_st_flip = 0, a_st_jchoose = 0, a_st_jback = 0, a_st_jram = 0;
+        int64_t a_st_wback = 0, a_st_wres = 0, a_st_wflip = 0;
+        double a_rt_back = 0, a_rt_res = 0;                        // this round's stamps (decode thread)
+        int64_t a_rw_back = 0, a_rw_res = 0, a_rw_flip = 0;        // this round's not-ready ticks per step (decode thread)
+        std::atomic<double> a_rj_choose{0}, a_rj_back{0}, a_rj_ram{0};   // this round's job thread times (ms)
         Clock::time_point a_t0;
         std::atomic<bool> a_err{false};
         double a_pick_ms = 0;             // the arena's inline choice, summed (the stats line)
         size_t a_lo = 0, a_hi = 0, a_bi = 0;   // the batch being copied in (a_copy_in), and where the next one starts
         std::vector<AHome> ahomes;   // [0] = CUDA0's cache, [k] = layer split stage k's
         std::unique_ptr<JobThread> ajob;
+        // STRATA_M6_PICK_AHEAD (arena, --secc-m6-mode apply, inline choice): a round's whole choice on the forecaster's own
+        // thread, started before the boundary that uses it.  The decode thread fills the snapshots and posts the job
+        // (m6_ahead_arm); from then until it waits for m6job (a_pick, or m6_ahead_drop) the job owns the forecaster's
+        // device state and everything here but the counters.
+        struct M6Ahead {
+            bool armed = false;                      // a job was posted and its result belongs to the next round
+            bool launch = false, decide = false;     // the round runs on the GPU / its list decides (not warm-up)
+            std::vector<float> usage;                // drive.d.usage and the table when it was armed, the swaps in
+            std::vector<int32_t> res;                // flight counted as landed
+            std::vector<ASwap> prod;                 // the tier's own choice on them (the log and the fallback)
+            std::vector<strata::core::M6Swap> sw;    // the controller's list
+            bool got = false;
+            double launch_ms = 0, prod_ms = 0, fc_ms = 0, sel_ms = 0, job_ms = 0;   // the last job's times
+            double wait_ms = 0;                      // what the decode thread still waited for it at the boundary
+            int64_t n = 0, dropped = 0;              // counters: rounds that used it, results nobody used
+            double s_launch = 0, s_prod = 0, s_fc = 0, s_sel = 0, s_job = 0, s_arm = 0;
+            std::vector<double> waits;
+        } m6a;
+        std::unique_ptr<JobThread> m6job;            // declared after what its job uses: it joins first
         // the arena mode (srcp == &arena_src): every expert is in the arena already, so a round is a copy in only - no
         // exchange buffers, no RAM moves (see a_arena below)
         const bool a_arena = srcp == &arena_src;
         // as the blocking tier's exchange buffers; the arena has none, so its rounds are as large as the blocking tier's
         const int64_t a_cap = a_arena ? o.adapt_swaps : std::min<int64_t>(o.adapt_swaps, 96);
+        // --secc-m6-mode apply: the forecaster's list replaces the tier's own choice
+        const bool m6_apply = m6_armed && m6.mode == strata::core::M6Mode::kApply;
+        // --secc-m6-budget: the forecaster's round cap (the controller's budget; in apply mode the most of its swaps one
+        // round carries).  Unset = the tier's cap.  Outside the arena every applied swap also needs an exchange buffer, so in
+        // apply mode the exchange region holds a_xcap = max(a_cap, a_m6cap) buffers (reserved with the RAM copy above) and
+        // the bounce region after it keeps the tier's own a_bcap = a_cap.  The tier's own rounds (warm-up, fallback, shadow)
+        // stay at a_cap and use exchange j / bounce a_xcap + j, which without the flag is a_cap + j.
+        const int64_t a_m6cap = m6_armed && o.secc_m6_budget > 0 ? (int64_t) o.secc_m6_budget : a_cap;
+        const int64_t a_xcap = m6_apply && !a_arena ? std::max(a_cap, a_m6cap) : a_cap;
+        const int64_t a_bcap = a_cap;
+        const bool a_m6_big = a_xcap > a_cap;   // applied rounds may exceed the tier's cap (bounce buffers handed out)
         const auto a_env = [](const char* name, int def) {
             const char* v = std::getenv(name);
             return v != nullptr && *v != 0 ? std::atoi(v) : def;
         };
         // arena only (the other modes keep their steps as they were): the choice on this thread (STRATA_ADAPT_PICK_INLINE),
-        // the wait for the copies (STRATA_ADAPT_ASYNC_WAIT), the copies in flight per tick (STRATA_ADAPT_ASYNC_BATCH, 0 = all)
-        const bool a_inline = a_arena && a_env("STRATA_ADAPT_PICK_INLINE", 1) != 0;
+        // the wait for the copies (STRATA_ADAPT_ASYNC_WAIT), the copies in flight per tick (STRATA_ADAPT_ASYNC_BATCH, 0 = all).
+        // --secc-m6-mode apply: the choice has to run where waiting for the forecast is allowed, the tier's job thread, so the
+        // inline choice is off there unless STRATA_M6_PICK_INLINE=1 (below).  Shadow leaves a_inline as it is.
+        const bool a_inline = a_arena && !m6_apply && a_env("STRATA_ADAPT_PICK_INLINE", 1) != 0;
+        // STRATA_M6_PICK_INLINE=1 (arena, apply mode; off by default): the choice runs on this thread after all.  It waits
+        // here for the forecast and the controller, and in exchange the round's copies go out at its first tick and land one
+        // tick later, instead of being posted at the tick after the job thread's choice.  The arena has no copies back, so
+        // nothing else waits.
+        const bool a_m6_inline = a_arena && m6_apply && a_env("STRATA_M6_PICK_INLINE", 0) != 0;
+        // Counters and a record file only (no decision reads them): where the decode thread's time goes on the rounds the
+        // forecaster decided inline, and the copies issued and landed per window.
+        std::vector<double> a_m6_fc, a_m6_sel, a_m6_post;   // ms per M6-decided inline round: wait / select / post
+        bool a_post_timing = false;                          // the round now being posted was decided by the forecaster
+        Clock::time_point a_post_t;                          // when its pick ended (the post window opens)
+        std::atomic<int64_t> a_copies_issued{0};             // copies cudaMemcpyAsync'd in a_in_one (job thread)
+        int64_t a_land_last = 0;                             // swaps marked resident at the last boundary (decode thread)
+        // STRATA_M6_PICK_AHEAD=1 (with STRATA_M6_PICK_INLINE=1, a model without the draft input): forecast, controller and
+        // the tier's own list run on the forecaster's thread from the moment the verify's routing is known, behind the commit
+        // and the next window's drafts; the boundary only takes the finished list, so the swaps land exactly when the inline
+        // choice's do.  =2 (pipelined): the job starts at the boundary before, behind the whole window, from one window less
+        // of routing.  0 (default): off.
+        const int a_m6_ahead = a_m6_inline && !m6.draft_on ? std::clamp(a_env("STRATA_M6_PICK_AHEAD", 0), 0, 2) : 0;
+        std::FILE* a_winrec = nullptr;                       // STRATA_M6_WINREC=path: one row per decode window
         const bool a_wait = a_arena && a_env("STRATA_ADAPT_ASYNC_WAIT", 1) != 0;
         const size_t a_batch = a_arena ? (size_t) std::max(0, a_env("STRATA_ADAPT_ASYNC_BATCH", 0)) : 0;
         // o.adapt_async_self (arena, one GPU, nothing explicit): the homes are set up, the job thread is created only when the
         // session's measurement turns the asynchronous tier on (asw_*, in the decode loop)
         const bool a_self = o.adapt_async_self && !o.adapt_async && a_arena && !drive.d.usage.empty();
         if ((o.adapt_async || a_self) && !drive.d.usage.empty() &&
-            ((src.complement_ready() && src.exchange_capacity() >= 2 * a_cap) || a_arena)) {
+            ((src.complement_ready() && src.exchange_capacity() >= a_xcap + a_bcap) || a_arena)) {
             ahomes.push_back({&xcache, adapt_stream, adapt_ev, 0, false});
             for (auto& st : stages) ahomes.push_back({&st->cache, st->adapt_stream, st->adapt_ev, st->dev, false});
             if (o.adapt_async) {
                 ajob = std::make_unique<JobThread>();
-                std::fprintf(stderr, "strata serve: adaptive tier asynchronous (--adapt-async 1): up to %lld swaps per round, "
-                                     "a round every %d windows%s\n", (long long) a_cap, o.adapt_every,
+                char m6cap[96] = "";   // said only when the forecaster's rounds may carry more than the tier's own cap
+                if (a_m6_big)
+                    std::snprintf(m6cap, sizeof m6cap, " (SECC M6 apply rounds: up to %lld)", (long long) a_m6cap);
+                std::fprintf(stderr, "strata serve: adaptive tier asynchronous (--adapt-async 1): up to %lld swaps per round%s, "
+                                     "a round every %d windows%s\n", (long long) a_cap, m6cap, o.adapt_every,
                              a_arena ? (ahomes.size() > 1 ? " (arena: copy-in only, each card from the arena)" : " (arena: copy-in only)") : "");
+                if (a_m6_inline)
+                    std::fprintf(stderr, "strata serve: SECC M6 choice inline in the arena (STRATA_M6_PICK_INLINE=1): the decode "
+                                         "thread waits for M6 at a round's first tick; its swaps land one tick later\n");
+                if (a_m6_ahead != 0) {
+                    m6job = std::make_unique<JobThread>();
+                    std::fprintf(stderr, "strata serve: SECC M6 ahead pick on (STRATA_M6_PICK_AHEAD=%d): the choice runs on M6's own "
+                                         "thread from %s; its swaps are posted at the next boundary\n", a_m6_ahead,
+                                 a_m6_ahead == 1 ? "the end of each verify, behind the commit and the drafts"
+                                                 : "the boundary before, behind the whole window (pipelined)");
+                }
             } else {
                 std::fprintf(stderr, "strata serve: adaptive tier: blocking, and the asynchronous tier is tried once the session "
                                      "shows the swaps hold the windows up (--adapt-async 0 or STRATA_ADAPT_ASYNC=0: never)\n");
             }
         }
+        // STRATA_M6_WINREC=path: one row per decode window of the asynchronous tier - its duration, the copies issued and
+        // landed, the misses.  Window time against copies per window gives the real price of a copy.  Nothing reads it here.
+        if (const char* wr = std::getenv("STRATA_M6_WINREC"); wr != nullptr && *wr != 0) {
+            if (!o.adapt_async)
+                std::fprintf(stderr, "strata serve: STRATA_M6_WINREC ignored: it records the asynchronous tier's "
+                                     "windows (win verify_us commit_us draft_us issued landed misses tok)\n");
+            else if ((a_winrec = std::fopen(wr, "wb")) == nullptr)
+                std::fprintf(stderr, "strata serve: STRATA_M6_WINREC: cannot open %s (no window record)\n", wr);
+            else {
+                std::setvbuf(a_winrec, nullptr, _IONBF, 0);   // every row lands at once: a killed run keeps its windows
+                std::fprintf(stderr, "strata serve: SECC M6 window record on: %s (win verify_us commit_us draft_us issued "
+                                     "landed misses tok; issued = copies posted to the device during the window, landed = "
+                                     "swaps marked resident at its opening boundary)\n", wr);
+            }
+        }
         strata::core::AdaptAsyncSelf asw;   // the session's choice between the two tiers (adapt_async_default.hpp)
         if (a_self && !ahomes.empty()) asw.arm();
+        // ---- --secc-m6: the last startup check, and the round log ------------------------------------------------
+        // Everything the forecaster needs that is not known at load time is known here: whether the asynchronous tier
+        // really came up (it decides for that tier's rounds, so without it there is nothing to shadow or apply), and the
+        // round cap.  A failure says one line and leaves it off.
+        if (m6_armed) {
+            std::string why;
+            if (ajob == nullptr)
+                why = "the asynchronous adaptive tier did not come up, and M6 decides for that tier's rounds";
+            if (!why.empty()) {
+                std::fprintf(stderr, "strata serve: SECC M6 off (--secc-m6-mode %s -> off): %s\n",
+                             o.secc_m6_mode.c_str(), why.c_str());
+                m6_armed = false;
+                o.secc_m6_mode = "off";
+                m6.dev.reset();
+                m6.model.reset();
+                m6.draft_on = false;
+            } else {
+                m6.budget = (int) a_m6cap;   // --secc-m6-budget, else the tier's cap (a_cap)
+                m6.r2_in = o.secc_m6_r2_in; m6.r2_out = o.secc_m6_r2_out;   // --secc-m6-r2 (0,0 = R2 unused)
+                // --secc-m6-pairing card: the cards are the tier's own (stage_of: one card without a layer split), and a
+                // swap trades one expert's slot and RAM place for another's - an exchange buffer, a slot and a RAM place
+                // are sized by the blob - so the pairs are drawn within a card AND an expert blob size: one group per
+                // (card, size), which is the card itself where its layers agree.  (A mixed-quant pack's layers are not all
+                // one size: Qwen3.8-Flash-Next UD-Q6_K_XL has one layer of a different quant, UD-Q4_K_XL five.)
+                if (o.secc_m6_pairing == "card") {
+                    std::string pwhy;
+                    if (m6.mode != strata::core::M6Mode::kApply) pwhy = "it applies to apply mode only (shadow logs M6's layer-mode list)";
+                    std::vector<strata::core::M6Card> cds;
+                    if (pwhy.empty()) {
+                        const auto blob_of = [&](int l) { return (long long) strata::kernels::cpu::expert_layout().blob_bytes(l); };
+                        int lo = 0;
+                        for (int l = 1; l <= (int) g.n_layers; ++l)
+                            if (l == (int) g.n_layers || (multi_gpu ? stage_of(l) != stage_of(l - 1) : false)) {
+                                std::vector<long long> sizes;   // the card's distinct blob sizes, in order of appearance
+                                for (int k = lo; k < l; ++k)
+                                    if (std::find(sizes.begin(), sizes.end(), blob_of(k)) == sizes.end()) sizes.push_back(blob_of(k));
+                                if (sizes.size() == 1) {
+                                    cds.push_back({lo, l, {}});
+                                } else {
+                                    for (const long long sz : sizes) {
+                                        strata::core::M6Card grp{lo, l, {}};
+                                        for (int k = lo; k < l; ++k) if (blob_of(k) == sz) grp.layers.push_back(k);
+                                        cds.push_back(grp);
+                                    }
+                                }
+                                lo = l;
+                            }
+                    }
+                    if (!pwhy.empty()) {
+                        std::fprintf(stderr, "strata serve: SECC M6 --secc-m6-pairing card refused: %s; pairing stays layer\n",
+                                     pwhy.c_str());
+                    } else {
+                        m6.pairing = strata::core::M6Pairing::kCard;
+                        m6.cards = cds;
+                        m6cuda::set_pairing(m6);
+                    }
+                }
+                std::string lpath = o.secc_m6_log;
+                if (lpath.empty() && !o.dump_routing.empty()) lpath = o.dump_routing + ".m6";
+                std::string err;
+                if (!lpath.empty() && !m6.log.open(lpath, m6.mode, (int32_t) g.n_layers, (int32_t) g.n_expert, m6.budget,
+                                                   m6.ctrl_w(), m6.ctrl_theta(), m6.ctrl_c(), err)) {
+                    std::fprintf(stderr, "strata serve: SECC M6 runs without its round log: %s\n", err.c_str());
+                    lpath.clear();
+                }
+                // shadow writes every 100th round's logits beside the log (for an offline check against the CPU reference);
+                // apply has no use for them - what it applied is in the record itself.
+                if (!lpath.empty() && m6.mode == strata::core::M6Mode::kShadow &&
+                    !m6.llog.open(lpath + ".logits", err)) {
+                    std::fprintf(stderr, "strata serve: SECC M6 runs without its logits side log: %s\n", err.c_str());
+                }
+                drive.m6_cap = &m6.cap;   // drive_pool_multi feeds the used set from now on
+                m6.on = true;
+                char m6r2[64] = "";   // said only when --secc-m6-r2 is non-zero
+                if (m6.r2_in != 0.f || m6.r2_out != 0.f)
+                    std::snprintf(m6r2, sizeof m6r2, " r2_in=%.2f r2_out=%.2f", (double) m6.r2_in, (double) m6.r2_out);
+                std::fprintf(stderr, "strata serve: SECC M6 %s on: %s (%lld x %lld experts, feature_contract %d; budget "
+                                     "%d, ctrl w=%.4f theta=%.4f c=%.2f ms%s; warm-up %d windows; CUDA%d%s)\n",
+                             strata::core::m6_mode_name(m6.mode), o.secc_m6.c_str(), (long long) g.n_layers,
+                             (long long) g.n_expert, strata::core::kM6FeatureContractImplemented, m6.budget,
+                             m6.ctrl_w(), m6.ctrl_theta(), m6.ctrl_c(), m6r2, m6.warmup, m6.dev_index,
+                             lpath.empty() ? "" : (std::string(", log ") + lpath).c_str());
+                if (m6.pairing == strata::core::M6Pairing::kCard) {
+                    std::string cs;
+                    for (const strata::core::M6Card& cd : m6.cards) {
+                        cs += (cs.empty() ? "" : ", ") + std::to_string(cd.lo) + "-" + std::to_string(cd.hi - 1);
+                        if (!cd.layers.empty()) cs += "[" + std::to_string(cd.layers.size()) + " of one blob size]";
+                    }
+                    std::fprintf(stderr, "strata serve: SECC M6 pairing card: a candidate may replace any victim of its card "
+                                         "and expert blob size (%zu groups: layers %s); the round log's `out` is then the "
+                                         "victim's layer * %lld + expert\n", m6.cards.size(), cs.c_str(), (long long) g.n_expert);
+                }
+                if (m6.mode == strata::core::M6Mode::kShadow && lpath.empty())
+                    std::fprintf(stderr, "strata serve: SECC M6 shadow logs nowhere: pass --secc-m6-log PATH (or "
+                                         "--dump-routing) to see what it would have swapped\n");
+                if (o.adapt_every != 4)
+                    std::fprintf(stderr, "strata serve: note: --adapt-every %d: the forecaster may decide a round every %d "
+                                         "window(s) instead of the tier's default 4\n", o.adapt_every, o.adapt_every);
+                if (m6.draft_on) {   // where its draft input comes from, said once
+                    std::fprintf(stderr, "strata serve: SECC M6 draft input on: a round reads the window it is about "
+                                         "to verify - its row-0 token, its MTP drafts' count and chain states (%d-wide, "
+                                         "token table %d x %d)%s\n",
+                                 m6.model->cfg.draft_state_dim, m6.model->cfg.draft_vocab + 1, m6.model->cfg.draft_tok_dim,
+                                 use_mtp ? "" : "; no --mtp drafter here, so every round sees 0 drafts");
+                    if (pipe)
+                        std::fprintf(stderr, "strata serve: note: --pipeline-windows: the pipelined decode stages no "
+                                             "draft input (its rounds read \"no next window\"); the serial loop does\n");
+                }
+            }
+        }
         // the pipelined loop's side (see above): whether stage `st` has no window in flight; per home, the copies back
         // and in to queue at its next gap, the RAM fence still to pass and the gaps seen
         std::function<bool(int)> a_pl_idle;
@@ -10744,15 +11340,17 @@ int main(int argc, char** argv) {
             (void) cudaStreamQuery(h.stream);
             h.used = true;
         };
-        auto a_pick = [&]() {   // step 1's choice (host work)
+        // step 1's choice by the tier's own rule (routing counts) on a snapshot of the usage and the table; it touches
+        // nothing else, so any thread may run it.  "prod" below is this rule's list, against the forecaster's.
+        auto a_prod_choice = [&](const std::vector<float>& usage, const std::vector<int32_t>& res, std::vector<ASwap>& picks) {
             struct C { float gain; int32_t layer, in, out; };
             std::vector<C> all;
             std::vector<std::pair<float, int32_t>> cand, vict;
             for (int64_t l = 0; l < g.n_layers; ++l) {
                 cand.clear();
                 vict.clear();
-                const float* u = a_usage.data() + l * g.n_expert;
-                const int32_t* r = a_res.data() + l * g.n_expert;
+                const float* u = usage.data() + l * g.n_expert;
+                const int32_t* r = res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
                     else vict.emplace_back(u[e], e);
@@ -10768,17 +11366,109 @@ int main(int argc, char** argv) {
                 }
             }
             std::sort(all.begin(), all.end(), [](const C& a, const C& b) { return a.gain > b.gain; });
-            aswaps.clear();
+            picks.clear();
             for (const C& c : all) {
-                if ((int64_t) aswaps.size() >= a_cap) break;
-                const int32_t slot = a_res[(size_t) c.layer * g.n_expert + c.out];
+                if ((int64_t) picks.size() >= a_cap) break;
+                const int32_t slot = res[(size_t) c.layer * g.n_expert + c.out];
                 if (slot < 0) continue;
                 // an exchange (as resident_stage_swaps): `in` from the RAM copy, `out` held by its slot alone takes its
                 // place there; otherwise `out` is in the copy already (the lend region) or `in` is not (a RAM budget)
                 const bool x = !a_arena && src.has_resident(c.layer, c.in) && !src.has_resident(c.layer, c.out);
-                aswaps.push_back({c.layer, c.in, c.out, slot, multi_gpu ? stage_of(c.layer) : 0, (int64_t) aswaps.size(), x,
-                                  nullptr});
+                picks.push_back({c.layer, c.in, c.out, slot, multi_gpu ? stage_of(c.layer) : 0, (int64_t) picks.size(), x,
+                                 nullptr, (int64_t) picks.size(), c.layer});
             }
+        };
+        // step 1's choice (host work).  `may_wait`: whether this thread may block for the forecaster's list - the tier's job
+        // thread may, and the decode thread only with STRATA_M6_PICK_INLINE=1
+        auto a_pick = [&](bool may_wait) {
+            const bool ahead = m6a.armed;   // STRATA_M6_PICK_AHEAD: this round's choice is on the forecaster's thread, or done
+            if (ahead) {
+                const Clock::time_point tw = Clock::now();
+                m6job->wait();
+                m6a.wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - tw).count();
+                m6a.armed = false;
+                ++m6a.n;
+                m6a.s_launch += m6a.launch_ms; m6a.s_prod += m6a.prod_ms; m6a.s_fc += m6a.fc_ms; m6a.s_sel += m6a.sel_ms;
+                m6a.s_job += m6a.job_ms;
+                m6a.waits.push_back(m6a.wait_ms);
+                aswaps.clear();
+                for (ASwap w : m6a.prod) {   // still true of the table now (it is, unless something else moved a slot)
+                    if (a_res[(size_t) w.layer * g.n_expert + w.in] >= 0 ||
+                        a_res[(size_t) w.layer_out * g.n_expert + w.out] != w.slot || helper_holds(w.layer, w.in)) continue;
+                    w.j = w.b = (int64_t) aswaps.size();
+                    aswaps.push_back(w);
+                }
+            } else a_prod_choice(a_usage, a_res, aswaps);
+            if (!m6.on) return;
+            // What the tier's own rule chose, for the log (and, in apply mode, for the fallback): like the controller's list,
+            // a round's choice before the checks at CopyBack trim it.
+            std::vector<strata::core::M6SwapRec> prod;
+            prod.reserve(aswaps.size());
+            const bool pcard = m6.pairing == strata::core::M6Pairing::kCard;   // the log's `out`: see the pairing line at start
+            for (const ASwap& w : aswaps)
+                prod.push_back({w.layer, w.in, pcard ? w.layer_out * (int32_t) g.n_expert + w.out : w.out, 0.f});
+            if (m6.mode == strata::core::M6Mode::kShadow) {   // shadow changes nothing: keep the choice for next round's record
+                m6.pend_prod = std::move(prod);
+                return;
+            }
+            const std::vector<ASwap> prod_aswaps = aswaps;   // what to fall back to
+            // apply: the controller's list replaces it, under the same rules per swap
+            strata::core::M6Fallback fb = m6.apply_reason;
+            std::vector<strata::core::M6SwapRec> applied;
+            if (fb == strata::core::M6Fallback::kNone) {
+                const auto tk_ctl = strata::core::secc_tick(&strata::core::SeccProf::m6_ctl_us,
+                                                            &strata::core::SeccProf::m6_ctl_n);
+                std::vector<strata::core::M6Swap> sw;
+                if (ahead) sw.swap(m6a.sw);
+                if (!(ahead ? m6a.got : m6cuda::take_swaps(m6, sw, may_wait))) {   // not in yet, or a device error
+                    fb = strata::core::M6Fallback::kNotReady;
+                } else {
+                    aswaps.clear();
+                    int64_t nb = 0;   // (a_m6_big) bounce buffers handed out this round, at most a_bcap
+                    for (const strata::core::M6Swap& s : sw) {
+                        if ((int64_t) aswaps.size() >= a_m6cap) break;   // --secc-m6-budget, else a_cap
+                        const int32_t l = s.layer, in = s.e_in, out = s.e_out;
+                        const int32_t lo = s.out_layer();   // the victim's layer (card pairing: any layer of the candidate's card)
+                        if (l < 0 || l >= (int32_t) g.n_layers || lo < 0 || lo >= (int32_t) g.n_layers || in < 0 ||
+                            in >= (int32_t) g.n_expert || out < 0 || out >= (int32_t) g.n_expert) continue;
+                        if (lo != l &&   // a cross-layer swap needs one card and one blob size (checked at start; kept here too)
+                            (m6.pairing != strata::core::M6Pairing::kCard || (multi_gpu && stage_of(l) != stage_of(lo)) ||
+                             strata::kernels::cpu::expert_layout().blob_bytes(l) !=
+                                 strata::kernels::cpu::expert_layout().blob_bytes(lo))) continue;
+                        const int32_t slot = a_res[(size_t) lo * g.n_expert + out];
+                        if (slot < 0) continue;                                  // `out` is not resident: no slot to take
+                        if (a_res[(size_t) l * g.n_expert + in] >= 0) continue;   // `in` is already here
+                        if (helper_holds(l, in)) continue;                       // #731: the disjoint-adapt helper owns it
+                        const bool x = !a_arena && src.has_resident(l, in) && !src.has_resident(lo, out);
+                        // the bounce buffer: b = j as in the tier's own rounds, unless this round may be larger than the
+                        // tier's cap - then only a copy in that will bounce (a_from's test: `in` not page-locked in the
+                        // RAM copy) takes one, in order, and a swap that would need one past a_bcap waits for a later
+                        // round.  In the resident RAM mode every expert outside VRAM is page-locked, so none bounces.
+                        int64_t b = (int64_t) aswaps.size();
+                        if (a_m6_big) {
+                            b = -1;
+                            if (!a_arena && !(src.pinned(l, in) && src.resident_blob(l, in) != nullptr)) {
+                                if (nb >= a_bcap) continue;
+                                b = nb++;
+                            }
+                        }
+                        aswaps.push_back({l, in, out, slot, multi_gpu ? stage_of(l) : 0, (int64_t) aswaps.size(), x,
+                                          nullptr, b, lo});
+                        applied.push_back({l, in, m6.pairing == strata::core::M6Pairing::kCard ? lo * (int32_t) g.n_expert + out : out,
+                                           s.margin});
+                    }
+                    ++m6.stats.decided;
+                }
+            }
+            if (fb != strata::core::M6Fallback::kNone) {   // the tier's own choice stands after all
+                aswaps = prod_aswaps;
+                m6.stats.add_fallback(fb);
+            }
+            m6.stats.prod_swaps += (int64_t) prod.size();
+            m6.stats.m6_swaps += (int64_t) applied.size();
+            if (m6.log.ok())
+                m6.log.write_round(m6.pend_round, m6.pend_win, m6.mode, fb, fb == strata::core::M6Fallback::kNotReady,
+                                   fb == strata::core::M6Fallback::kNone, prod, applied);
         };
         auto a_back = [&](int hi) {   // step 1's copies back (D2H) from home hi's cache, then its event
             AHome& h = ahomes[(size_t) hi];
@@ -10787,11 +11477,11 @@ int main(int argc, char** argv) {
                 const strata::core::OnDevice on(h.dev);
                 for (const ASwap& w : aswaps) {
                     if (w.home != hi || !w.exchange) continue;
-                    if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.layer), h.cache->device_slot(w.slot),
-                                                              (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.layer),
+                    if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.layer_out), h.cache->device_slot(w.slot),
+                                                              (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.layer_out),
                                                               cudaMemcpyDeviceToHost, h.stream); e != cudaSuccess) {
                         std::fprintf(stderr, "strata serve: adaptive tier: copy back of layer %d slot %d (CUDA%d) failed: %s\n",
-                                     (int) w.layer, (int) w.slot, h.dev, cudaGetErrorString(e));
+                                     (int) w.layer_out, (int) w.slot, h.dev, cudaGetErrorString(e));
                         a_err = true;
                     }
                     any = true;
@@ -10811,8 +11501,12 @@ int main(int argc, char** argv) {
             }
             if (src.pinned(w.layer, w.in))
                 if (const uint8_t* b = src.resident_blob(w.layer, w.in)) return b;
-            // pageable, or not in the RAM copy: through a bounce buffer (an async copy)
-            uint8_t* bb = src.exchange_buffer(a_cap + w.j);
+            // pageable, or not in the RAM copy: through a bounce buffer (an async copy).  w.b < 0 only in a forecaster's
+            // round beyond the tier's cap whose choice found `in` page-locked; should that have changed since, a RAM copy
+            // is still copied straight from its pageable place (synchronous for this thread, correct either way).
+            if (w.b < 0)
+                if (const uint8_t* b = src.resident_blob(w.layer, w.in)) return b;
+            uint8_t* bb = w.b >= 0 ? src.exchange_buffer(a_xcap + w.b) : nullptr;
             if (bb == nullptr || !src.copy_blob(w.layer, w.in, bb)) {
                 std::fprintf(stderr, "strata serve: adaptive tier: layer %d expert %d could not be read\n", (int) w.layer,
                              (int) w.in);
@@ -10830,12 +11524,24 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: adaptive tier: copy of layer %d into slot %d (CUDA%d) failed: %s\n",
                              (int) w.layer, (int) w.slot, h.dev, cudaGetErrorString(e));
                 a_err = true;
-            }
+            } else a_copies_issued.fetch_add(1, std::memory_order_relaxed);   // (STRATA_M6_WINREC)
         };
         auto a_choose = [&]() {   // step 1 on the job thread (the serial loop)
-            a_pick();
+            const Clock::time_point tc0 = Clock::now();   // (the round's timing: the choice, then the copies back)
+            a_pick(true);   // this thread may wait
+            const Clock::time_point tc1 = Clock::now();
             for (AHome& h : ahomes) h.used = false;
             for (size_t hi = 0; hi < ahomes.size(); ++hi) a_back((int) hi);
+            // the copies' events are waited for here, not at the tick: a_ready needs the job idle and the events done, so
+            // the step completes at the same moment, and the wait shows in the round's timing
+            for (AHome& h : ahomes)
+                if (h.used) {
+                    const strata::core::OnDevice on(h.dev);
+                    if (cudaEventSynchronize(h.ev) != cudaSuccess) a_err = true;
+                }
+            const Clock::time_point tc2 = Clock::now();
+            a_rj_choose = std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+            a_rj_back = std::chrono::duration<double, std::milli>(tc2 - tc1).count();
         };
         auto a_copy_in = [&]() {   // step 2 on the job thread (the serial loop): each source read, then copied in
             std::vector<uint8_t> used(ahomes.size(), 0);
@@ -10900,10 +11606,146 @@ int main(int argc, char** argv) {
             astate = AState::CopyBack;
             for (int st = 0; st < (int) ahomes.size(); ++st) a_gap(st);
         };
+        // --secc-m6-mode shadow: collect the round that is pending - the one launched before this - and write its record.
+        // Called at a round start (where the tier's own list has long been finished by a_pick) and at a request's end, so that
+        // the last round is in the log too.  `flush` (the request's end) writes nothing when the result is not in yet: the
+        // round stays pending and its own record is written later, never another round's.  False = left pending.  Decode
+        // thread only; m6cuda::ready() is an event query, so this never blocks.
+        auto m6_collect = [&](bool flush) -> bool {
+            if (!m6.on || m6.mode != strata::core::M6Mode::kShadow || !m6.pend_valid) return false;
+            std::vector<strata::core::M6SwapRec> list;
+            strata::core::M6Fallback fb = m6.pend_fallback;
+            bool late = false;
+            if (m6.pend_launched) {   // that round really ran, so its swaps are what we collect - also during warm-up: the
+                                      // record then carries the early list with fallback kWarmup, for the reader to skip
+                const bool rdy = m6cuda::ready(m6);
+                if (!rdy && flush) return false;
+                std::vector<strata::core::M6Swap> sw;
+                if (!rdy || !m6cuda::take_swaps(m6, sw, false)) {
+                    if (fb == strata::core::M6Fallback::kNone)   // too late for its own round: counted, and never
+                        fb = strata::core::M6Fallback::kNotReady;  // collected again as some later round's answer
+                    ++m6.stats.not_ready;
+                    late = true;
+                } else {
+                    for (const strata::core::M6Swap& s : sw) list.push_back({s.layer, s.e_in, s.e_out, s.margin});   // (shadow: layer pairing)
+                }
+            }
+            if (m6.log.ok())
+                m6.log.write_round(m6.pend_round, m6.pend_win, m6.mode, fb, late, false, m6.pend_prod, list);
+            m6.stats.prod_swaps += (int64_t) m6.pend_prod.size();
+            m6.stats.m6_swaps += (int64_t) list.size();
+            if (fb != strata::core::M6Fallback::kNone) m6.stats.add_fallback(fb);
+            // Every 100th round also keeps its raw logits, for an offline check on the same trace.  debug_logits() is
+            // synchronous, but it runs only once the round is ready, so it costs its own copy back and no kernel wait.
+            if (m6.pend_launched && !late && m6.llog.ok() && m6.pend_round % 100 == 0) {
+                std::vector<float> lg;
+                m6cuda::debug_logits(m6, lg);
+                const int32_t np = m6.model ? (int32_t) m6.model->cfg.n_pairs() : 0;
+                const int32_t nr = m6.model ? m6.model->cfg.n_ranges : 0;
+                if ((size_t) np * (size_t) nr == lg.size()) {
+                    m6.llog.write(m6.pend_round, m6.pend_win, lg.data(), np, nr);
+                    ++m6.stats.logits_records;
+                }
+            }
+            m6.pend_valid = false;
+            return true;
+        };
+        // The start of a round for the forecaster: whether it runs and may decide, its record, the residency it reads and the
+        // launch (which only enqueues; nothing here waits).  `ahead` (STRATA_M6_PICK_AHEAD): the round is the one the next
+        // boundary starts, so the swaps in flight count as resident - they land before it - and the forecaster's own thread
+        // launches it (m6_ahead_arm).  Otherwise it is the round starting now, launched here.
+        auto m6_prologue = [&](bool ahead) {
+            ++m6.stats.rounds;
+            m6.pend_round = a_rounds + (ahead ? 1 : 0);
+            m6.pend_win = m6.last_win;   // the engine's window index at the last commit (same thread)
+            bool launch = true;          // false only when the round cannot run at all (device error)
+            strata::core::M6Fallback gate = strata::core::M6Fallback::kNone;
+            const std::string derr = m6cuda::last_error(m6);
+            if (!derr.empty()) {   // a CUDA error ends the forecaster, not the engine: say it once, and the tier decides alone
+                if (!m6.err_said) {
+                    m6.err_said = true;
+                    std::fprintf(stderr, "strata serve: SECC M6 stopped: %s (the adaptive tier keeps its own rule)\n",
+                                 derr.c_str());
+                }
+                gate = strata::core::M6Fallback::kError;
+                launch = false;
+            } else if (m6.res.size() > (ahead ? host_res.size() : a_res.size())) {
+                gate = strata::core::M6Fallback::kNotLaunched;   // cannot happen after the shape check
+                launch = false;
+            } else if (m6.stats.windows < (int64_t) m6.warmup) {
+                gate = strata::core::M6Fallback::kWarmup;   // it runs and is logged, but decides nothing
+            }
+            if (!ahead && m6.mode == strata::core::M6Mode::kShadow) m6_collect(false);
+            m6.pend_prod.clear();
+            m6.pend_fallback = gate;
+            m6.pend_launched = launch;
+            m6.apply_reason = gate;   // a_pick: kNone only when the round ran and warm-up is over
+            if (launch) {
+                const auto tk_fc = ahead ? strata::core::SeccTick(nullptr)   // (its thread times it)
+                                         : strata::core::secc_tick(&strata::core::SeccProf::m6_fc_us, &strata::core::SeccProf::m6_fc_n);
+                for (size_t i = 0; i < m6.res.size(); ++i)
+                    m6.res[i] = (ahead ? host_res[i] : a_res[i]) >= 0 ? (uint8_t) 1 : (uint8_t) 0;
+                if (ahead)   // the round in flight: its experts count as resident, their victims are already out
+                    for (const ASwap& w : aswaps) m6.res[(size_t) w.layer * g.n_expert + w.in] = 1;
+                else m6cuda::launch_round(m6, m6.res.data(), m6.budget);
+                ++m6.stats.launched;
+            }
+            m6a.launch = ahead && launch;
+            if (!ahead && m6.mode == strata::core::M6Mode::kShadow) m6.pend_valid = true;
+        };
+        // STRATA_M6_PICK_AHEAD: start the next round's choice on the forecaster's thread, when the next boundary starts a round.
+        // Decode thread, nothing waits.  Nothing else changes the table or the usage counts before that boundary (=1), or only this
+        // window's own counts (=2); the boundary checks every swap against the table again anyway.
+        auto m6_ahead_arm = [&]() {
+            if (a_m6_ahead == 0 || !m6.on || !ajob || !m6job || m6a.armed || !m6job->idle()) return;
+            if (astate != AState::Idle && astate != AState::SwapIn) return;
+            if (a_win + 1 - a_last < (int64_t) o.adapt_every) return;
+            const Clock::time_point t0 = Clock::now();
+            m6a.usage = drive.d.usage;
+            m6a.res = host_res;
+            for (const ASwap& w : aswaps) m6a.res[(size_t) w.layer * g.n_expert + w.in] = w.slot;   // in flight: landed by then
+            m6_prologue(true);
+            m6a.decide = m6.apply_reason == strata::core::M6Fallback::kNone;
+            m6a.armed = true;
+            m6job->post([&] {
+                auto ms = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
+                const Clock::time_point j0 = Clock::now();
+                if (a_m6_ahead == 2) ajob->wait();   // the round just posted is issued first
+                const Clock::time_point j1 = Clock::now();
+                if (m6a.launch) {
+                    const auto tk_fc = strata::core::secc_tick(&strata::core::SeccProf::m6_fc_us, &strata::core::SeccProf::m6_fc_n);
+                    m6cuda::launch_round(m6, m6.res.data(), m6.budget);
+                }
+                const Clock::time_point j2 = Clock::now();
+                a_prod_choice(m6a.usage, m6a.res, m6a.prod);
+                const Clock::time_point j3 = Clock::now();
+                m6a.got = false;
+                m6a.fc_ms = m6a.sel_ms = 0;
+                m6a.sw.clear();
+                if (m6a.launch && m6a.decide) {
+                    m6a.got = m6cuda::take_swaps(m6, m6a.sw, true);
+                    m6cuda::take_timings(m6, m6a.fc_ms, m6a.sel_ms);
+                }
+                m6a.launch_ms = ms(j1, j2);
+                m6a.prod_ms = ms(j2, j3);
+                m6a.job_ms = ms(j0, Clock::now());
+            });
+            m6a.s_arm += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        };
+        // an error exit can leave the job running: it ends before anything it uses goes out of scope
+        struct M6JobJoin { std::unique_ptr<JobThread>& j; ~M6JobJoin() { if (j) j->wait(); } } m6_job_join{m6job};
+        // a request ended, or the tier drains: no boundary will use what was launched for it.  The forecaster keeps the
+        // windows it read; only the list is thrown away.
+        auto m6_ahead_drop = [&]() {
+            if (m6job) m6job->wait();
+            if (m6a.armed) ++m6a.dropped;
+            m6a.armed = false;
+        };
         // between windows: `drain` finishes the round in flight and starts none; `count` false (the pipelined loop
         // between verdicts) moves it on without counting a window.  False when a copy failed.
         auto adapt_tick = [&](bool drain, bool count = true) -> bool {
             if (!ajob) return true;
+            if (drain) m6_ahead_drop();
             if (!drain && count) ++a_win;   // one tick per window
             const bool pl = (bool) a_pl_idle;
             if (pl)
@@ -10916,21 +11758,35 @@ int main(int argc, char** argv) {
                     a_last = a_win;
                     ++a_rounds;
                     a_t0 = Clock::now();
+                    a_rt_back = a_rt_res = 0; a_rw_back = a_rw_res = a_rw_flip = 0;   // (the round's timing)
+                    a_rj_choose = 0; a_rj_back = 0; a_rj_ram = 0;
                     a_usage = drive.d.usage;
                     a_res = host_res;
+                    if (m6.on && !m6a.armed) m6_prologue(false);   // (armed: STRATA_M6_PICK_AHEAD ran it already)
                     // #477: the routing counted, as adapt() counts it (--expert-profile-save; else `heat` is empty)
                     for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
                     for (float& v : drive.d.usage) v *= o.adapt_decay;
-                    if (a_inline) {   // the arena: choose here (no copy back to wait for), then straight on to step 2
+                    if (a_inline || a_m6_inline) {   // the arena: choose here (no copy back to wait for), then step 2
                         const Clock::time_point tp0 = Clock::now();
-                        a_pick();
+                        const int64_t dec0 = m6.stats.decided;   // did the forecaster decide this round?
+                        const bool ahead = m6a.armed;
+                        a_pick(a_m6_inline);   // the tier's own choice never waits here; the forecaster's (opt-in) does
                         a_pick_ms += std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
+                        if (a_m6_inline && m6.stats.decided > dec0) {
+                            double wms = 0.0, sms = 0.0;
+                            if (ahead) wms = m6a.wait_ms;   // what this thread waited; the selection was not on it
+                            else m6cuda::take_timings(m6, wms, sms);
+                            a_m6_fc.push_back(wms);
+                            a_m6_sel.push_back(sms);
+                            a_post_timing = true;   // the post window opens: victim-out, res upload and batch posting follow
+                            a_post_t = Clock::now();
+                        }
                         for (AHome& h : ahomes) h.used = false;
                         astate = AState::CopyBack;
                         continue;
                     }
                     if (pl) {
-                        ajob->post(a_pick);
+                        ajob->post([&] { a_pick(true); });
                         astate = AState::Pick;
                     } else {
                         ajob->post(a_choose);
@@ -10946,25 +11802,30 @@ int main(int argc, char** argv) {
                     continue;
                 case AState::CopyBack: {   // step 2: the evicted experts leave the GPU's plan
                     if (a_due(a_back_due)) return true;   // (pipelined) a card not seen idle since the choice
-                    if (!a_ready(drain)) return true;
+                    if (!a_ready(drain)) { ++a_rw_back; return true; }
                     if (a_err.load()) return false;
+                    a_rt_back = std::chrono::duration<double, std::milli>(Clock::now() - a_t0).count();
                     size_t k = 0;
                     for (size_t i = 0; i < aswaps.size(); ++i) {
                         const ASwap w = aswaps[i];
-                        const size_t out = (size_t) w.layer * g.n_expert + w.out;
+                        const size_t out = (size_t) w.layer_out * g.n_expert + w.out;
                         if (host_res[out] != w.slot) continue;   // the table moved since the snapshot: not this one
-                        if (w.exchange && !src.stage_exchange(w.layer, w.in, w.out, w.j)) {
-                            std::fprintf(stderr, "strata serve: adaptive tier: stage_exchange refused layer %d in %d out %d\n",
-                                         (int) w.layer, (int) w.in, (int) w.out);
+                        if (w.exchange && !src.stage_exchange(w.layer, w.in, w.layer_out, w.out, w.j)) {
+                            std::fprintf(stderr, "strata serve: adaptive tier: stage_exchange refused layer %d in %d (out: layer %d) %d\n",
+                                         (int) w.layer, (int) w.in, (int) w.layer_out, (int) w.out);
                             return false;
                         }
                         host_res[out] = strata::core::kNotResident;   // the CPU computes it from the next window on
-                        srcp->prefetch(w.layer, w.out);
+                        srcp->prefetch(w.layer_out, w.out);
                         aswaps[k++] = w;
                     }
                     aswaps.resize(k);
                     if (aswaps.empty()) {   // nothing to move (converged, or the table moved since the snapshot): the round ends here
                         a_ms += std::chrono::duration<double, std::milli>(Clock::now() - a_t0).count();
+                        if (a_post_timing) {   // (nothing was posted)
+                            a_m6_post.push_back(std::chrono::duration<double, std::milli>(Clock::now() - a_post_t).count());
+                            a_post_timing = false;
+                        }
                         astate = AState::Idle;
                         continue;
                     }
@@ -10978,19 +11839,24 @@ int main(int argc, char** argv) {
                         a_lo = a_hi = a_bi = 0;
                         a_post_batch();
                     }
+                    if (a_post_timing) {   // victims out, table uploaded, copies posted
+                        a_m6_post.push_back(std::chrono::duration<double, std::milli>(Clock::now() - a_post_t).count());
+                        a_post_timing = false;
+                    }
                     astate = AState::SwapIn;
                     if (!drain) return true;
                     continue;
                 }
                 case AState::SwapIn:   // step 3: the new experts are in their slots
                     if (a_due(a_in_due)) return true;   // (pipelined) a card not seen idle since step 2
-                    if (!a_ready(drain || a_wait)) return true;
+                    if (!a_ready(drain || a_wait)) { ++a_rw_res; return true; }
                     if (a_err.load()) return false;
                     for (size_t i = pl ? 0 : a_lo; i < (pl ? aswaps.size() : a_hi); ++i) {   // (the batch just landed)
                         const ASwap& w = aswaps[i];
                         host_res[(size_t) w.layer * g.n_expert + w.in] = w.slot;
                         srcp->release(w.layer, w.in);
                     }
+                    a_land_last = pl ? (int64_t) aswaps.size() : (int64_t) (a_hi - a_lo);   // (STRATA_M6_WINREC)
                     if (pl) a_res_dirty = true;
                     else res_upload();
                     a_swapped += pl ? (int64_t) aswaps.size() : (int64_t) (a_hi - a_lo);
@@ -10999,6 +11865,12 @@ int main(int argc, char** argv) {
                         a_post_batch();
                         if (!drain) return true;
                         continue;
+                    }
+                    a_rt_res = std::chrono::duration<double, std::milli>(Clock::now() - a_t0).count();
+                    if (!pl) {   // the last batch is resident now: ticks since the round started
+                        const int64_t lt = std::max<int64_t>(a_win - a_last, 1);
+                        ++a_land_n; a_land_res_sum += lt; a_land_hist[std::min<int64_t>(lt, 5) - 1]++;
+                        a_land_open = true;
                     }
                     if (pl)   // the RAM moves wait for a gap after this step on every card whose layers exchanged
                         for (const ASwap& w : aswaps)
@@ -11019,14 +11891,26 @@ int main(int argc, char** argv) {
                     std::fill(a_ram_due.begin(), a_ram_due.end(), (uint8_t) 0);
                     astate = AState::Commit;
                     if (src.exchange_rotation()) continue;   // STRATA_EXCHANGE_ROTATE: no bytes move, the flip is all there is
-                    ajob->post([&] { src.commit_copies(); });
+                    ajob->post([&] {
+                        const Clock::time_point tr0 = Clock::now();
+                        src.commit_copies();
+                        a_rj_ram = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+                    });
                     if (!drain) return true;
                     continue;
                 case AState::Commit:   // step 4
-                    if (!a_ready(drain)) return true;
+                    if (!a_ready(drain)) { ++a_rw_flip; return true; }
                     if (a_err.load()) return false;
                     if (!a_arena) src.commit_flip();
+                    {   // the round's timing: this one copied something (an empty one ended at CopyBack)
+                        ++a_st_n; a_st_swaps += (int64_t) aswaps.size();
+                        a_st_back += a_rt_back; a_st_res += a_rt_res;
+                        a_st_flip += std::chrono::duration<double, std::milli>(Clock::now() - a_t0).count();
+                        a_st_jchoose += a_rj_choose.load(); a_st_jback += a_rj_back.load(); a_st_jram += a_rj_ram.load();
+                        a_st_wback += a_rw_back; a_st_wres += a_rw_res; a_st_wflip += a_rw_flip;
+                    }
                     a_ms += std::chrono::duration<double, std::milli>(Clock::now() - a_t0).count();
+                    if (a_land_open) { a_land_flip_sum += a_win - a_last; a_land_open = false; }
                     aswaps.clear();
                     astate = AState::Idle;
                     continue;   // a round due now starts at this same boundary
@@ -14388,6 +15272,8 @@ int main(int argc, char** argv) {
             };
             const DecSnap ds0 = dec_snap();
             double dt_run = 0, dt_commit = 0, dt_draft = 0;
+            // STRATA_M6_WINREC: the counters at the last row, so that a row holds one window's copies and misses
+            int64_t wr_iss0 = a_copies_issued.load(std::memory_order_relaxed), wr_mis0 = drive.d.multi_misses;
             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
             int64_t dec_windows = 0, dec_T = 0;
@@ -15239,7 +16125,25 @@ int main(int argc, char** argv) {
                     if ((int) swaps.size() > ram_adapt_n) swaps.resize((size_t) ram_adapt_n);
                     for (const RamSwap& x : swaps) src.replace_resident(x.layer, x.in, x.out);
                 }
-                if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
+                // The forecaster's draft input (a model with that option): a round this tick launches decides after the last
+                // committed window, and this is the window it will verify next.  Its rows and T are final here, and the
+                // drafter that made them synchronized at the end of the last iteration, so its MTP chain states are in
+                // hid_cap.h_mtp, slot j-1 for row j, until the next draft.  The count follows the .hidden dump's rule (every
+                // row past row 0, capped by the draft buffer), so a window reads what the training data held; a request's
+                // first window has no window before it and reads none.
+                if (m6.on && m6.draft_on) {
+                    m6.draft.has_next = !first_window && m6.req.continues(rounds, p);
+                    m6.draft.tok0 = window[0];
+                    m6.draft.nd = m6.draft.has_next && use_mtp && hid_cap.h_mtp != nullptr
+                                      ? (int) std::min<size_t>((size_t) (T - 1), drafts.size()) : 0;
+                    m6.draft.states = hid_cap.h_mtp;
+                    ++m6.draft_staged;
+                    m6.draft_hn += m6.draft.has_next ? 1 : 0;
+                    m6.draft_nd += m6.draft.nd;
+                }
+                const bool m6_tick_ok = adapt_tick(false);   // --adapt-async: the round in flight moves on a step when it can
+                if (m6.draft_on) m6.draft = strata::core::M6DraftIn{};   // any other launch reads "no next window"
+                if (!m6_tick_ok) {
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
                 }
@@ -15262,7 +16166,9 @@ int main(int argc, char** argv) {
                     std::printf("ERR the K/V cannot grow: no VRAM is left\n");
                     return 1;
                 }
+                if (a_m6_ahead == 2) m6_ahead_arm();   // pipelined: the next boundary's choice, behind this whole window
                 tr("window", p, T);
+                if (m6.on) m6.cap.begin();   // --secc-m6: this window's routed ids, for its used set
                 const Clock::time_point tw0 = Clock::now();
                 // STRATA_SPEC_PROB: the MTP drafts' distributions q, judged by rejection sampling (core/spec_prob.hpp);
                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
@@ -15298,8 +16204,9 @@ int main(int argc, char** argv) {
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
                 const Clock::time_point tw1 = Clock::now();
-                // The window's trace record, now that `a` (the accept count, final here) is known, before the adapt thread starts.
-                if (secc_windows != nullptr || hid_sink != nullptr) {
+                // The window's record, now that `a` (the accept count, final here) is known: the trace files, and the
+                // forecaster's inputs.  Before the adapt thread starts.
+                if (secc_windows != nullptr || hid_sink != nullptr || m6.on) {
                     strata::core::SeccWindowInfo wi;
                     const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::system_clock::now().time_since_epoch()).count();
@@ -15322,6 +16229,31 @@ int main(int argc, char** argv) {
                     {   // STRATA_SECC_PROF: the hidden record's host time (pack + .hidden write + flush)
                         const auto tk_hid = strata::core::secc_tick(&strata::core::SeccProf::hidrec_us, &strata::core::SeccProf::hidrec_n);
                         hidden_record(wi);   // (returns at once without --dump-hidden)
+                    }
+                    if (m6.on) {   // this window's forecast inputs: host work only, no CUDA call, nothing waits
+                        const auto tk_m6 = strata::core::secc_tick(&strata::core::SeccProf::m6_upd_us,
+                                                                   &strata::core::SeccProf::m6_upd_n);
+                        m6.last_win = wi.win;
+                        const int32_t* ids = nullptr;
+                        const uint8_t* counts = nullptr;
+                        int n_ids = 0;
+                        m6.cap.finish(ids, n_ids, counts);   // sorted unique pair ids + rows routing each (capped 255)
+                        const float* fin = hid_cap.h_final != nullptr
+                                               ? hid_cap.h_final +
+                                                     (size_t) std::max(0, wi.n_keep - 1) * (size_t) hid_cap.d_model
+                                               : nullptr;   // the last accepted row's final hidden, as .hidden packs it
+                        const uint16_t* ctx = nullptr;
+                        if (fin != nullptr) {   // without a capture the context is null, and the topic averages stay as they are
+                            strata::core::m6_hidden_to_f16(m6.ctx_f16.data(), fin, (int) m6.ctx_f16.size());
+                            ctx = m6.ctx_f16.data();
+                        }
+                        const bool new_req = m6.req.update(wi.win, wi.pos, wi.n_keep);
+                        if (m6job) m6job->wait();   // =2: the job reads the staged windows (long done; a formality)
+                        m6cuda::push_window(m6, ids, n_ids, counts, wi.T, new_req, ctx);
+                        ++m6.stats.windows;
+                        // The next boundary's choice starts here, with this window's routing in: its GPU time and its host
+                        // work hide behind the commit and the drafts.  An end of sequence in this window wastes one.
+                        if (a_m6_ahead == 1 && !cancelled && produced_n + (merged ? 1 : a + 1) < max_new) m6_ahead_arm();
                     }
                 }
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
@@ -15380,6 +16312,19 @@ int main(int argc, char** argv) {
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
+                    if (a_winrec != nullptr) {   // one row per decode window (columns: the startup line)
+                        auto usd = [](Clock::time_point a0, Clock::time_point b0) {
+                            return std::chrono::duration_cast<std::chrono::microseconds>(b0 - a0).count();
+                        };
+                        const int64_t iss = a_copies_issued.load(std::memory_order_relaxed);
+                        const int64_t mis = drive.d.multi_misses;
+                        std::fprintf(a_winrec, "%lld %lld %lld %lld %lld %lld %lld %d\n",
+                                     (long long) (rounds - 1), (long long) usd(tw0, tw1), (long long) usd(tw1, tw2),
+                                     (long long) usd(tw2, tw3), (long long) (iss - wr_iss0), (long long) a_land_last,
+                                     (long long) (mis - wr_mis0), (int) (a + 1));
+                        wr_iss0 = iss; wr_mis0 = mis;   // per-window bases for the next row
+                        a_land_last = 0;
+                    }
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
                 if (adapt_thr.joinable()) {
@@ -15432,6 +16377,7 @@ int main(int argc, char** argv) {
                 p += a + 1;
             }
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+            m6_ahead_drop();
             // the last commit (set_commit_async): the session is complete before anything reads or copies it
             if (!ver.wait_commit(err)) {
                 std::printf("ERR %s\n", err.c_str());
@@ -15775,9 +16721,90 @@ int main(int argc, char** argv) {
             if (ajob) {
                 if (a_arena)
                     std::fprintf(stderr, " (arena, copy-in only, batch %zu, wait %d, pick %s %.2f ms/round)\n", a_batch,
-                                 (int) a_wait, a_inline ? "inline" : "on the job", a_rounds > 0 ? a_pick_ms / (double) a_rounds : 0.0);
+                                 (int) a_wait, (a_inline || a_m6_inline) ? "inline" : "on the job", a_rounds > 0 ? a_pick_ms / (double) a_rounds : 0.0);
                 else
                     std::fprintf(stderr, "\n");
+                // when a round's experts land, in window ticks from its start (the serial loop)
+                if (a_land_n > 0)
+                    std::fprintf(stderr, "strata serve: asynchronous adaptive tier landing: %lld rounds; ticks start->resident "
+                                         "1:%lld 2:%lld 3:%lld 4:%lld 5+:%lld (mean %.2f); start->flip mean %.2f\n",
+                                 (long long) a_land_n, (long long) a_land_hist[0], (long long) a_land_hist[1],
+                                 (long long) a_land_hist[2], (long long) a_land_hist[3], (long long) a_land_hist[4],
+                                 (double) a_land_res_sum / (double) a_land_n, (double) a_land_flip_sum / (double) std::max<int64_t>(a_land_n - (a_land_open ? 1 : 0), 1));   // a round still in flight has no flip yet
+                // where a round's time goes (the serial loop; per round that copied something)
+                if (a_st_n > 0) {
+                    const double n = (double) a_st_n;
+                    std::fprintf(stderr, "strata serve: asynchronous adaptive tier steps: %lld rounds, %.1f swaps/round; ms from "
+                                         "start: victims out %.2f, resident %.2f, flip %.2f; job thread per round: choose %.2f, "
+                                         "copy-back issue+wait %.2f, RAM moves %.2f; waits at ticks (not ready): copyback %lld, "
+                                         "swapin %lld, commit %lld\n",
+                                 (long long) a_st_n, (double) a_st_swaps / n, a_st_back / n, a_st_res / n, a_st_flip / n,
+                                 a_st_jchoose / n, a_st_jback / n, a_st_jram / n, (long long) a_st_wback,
+                                 (long long) a_st_wres, (long long) a_st_wflip);
+                }
+                // the decode thread's wait with the inline choice, over the rounds the forecaster decided only
+                if (a_m6_inline && !a_m6_fc.empty()) {
+                    auto q3 = [](std::vector<double> v, double& mean, double& p95, double& mx) {
+                        std::sort(v.begin(), v.end());
+                        double s = 0.0; for (const double d : v) s += d;
+                        mean = s / (double) v.size();
+                        p95 = v[(size_t) ((double) (v.size() - 1) * 0.95)];
+                        mx = v.back();
+                    };
+                    double fm, f9, fx, sm, s9, sx, pm, p9, px;
+                    q3(a_m6_fc, fm, f9, fx); q3(a_m6_sel, sm, s9, sx); q3(a_m6_post, pm, p9, px);
+                    std::fprintf(stderr, "strata serve: SECC M6 inline wait per M6-decided round (%zu of %lld rounds; %.2f rounds/"
+                                         "window, %.1f swaps/window): forecast wait mean %.2f p95 %.2f max %.2f ms; host select "
+                                         "mean %.2f p95 %.2f max %.2f ms; victim-out + post mean %.2f p95 %.2f max %.2f ms\n",
+                                 a_m6_fc.size(), (long long) m6.stats.rounds, a_win > 0 ? (double) a_rounds / (double) a_win : 0.0,
+                                 a_win > 0 ? (double) a_swapped / (double) a_win : 0.0, fm, f9, fx, sm, s9, sx, pm, p9, px);
+                }
+                if (a_m6_ahead != 0 && m6a.n > 0) {
+                    std::vector<double> v = m6a.waits;
+                    std::sort(v.begin(), v.end());
+                    double s = 0.0; for (const double d : v) s += d;
+                    const double n = (double) m6a.n;
+                    std::fprintf(stderr, "strata serve: SECC M6 ahead pick (STRATA_M6_PICK_AHEAD=%d): %lld rounds, %lld dropped; decode "
+                                         "thread per round: start %.3f ms, wait left at the boundary mean %.3f p95 %.3f max %.3f ms; "
+                                         "M6 thread per round: launch %.2f, production's list %.2f, forecast wait %.2f, select %.3f, "
+                                         "whole job %.2f ms\n",
+                                 a_m6_ahead, (long long) m6a.n, (long long) m6a.dropped, m6a.s_arm / n, s / (double) v.size(),
+                                 v[(size_t) ((double) (v.size() - 1) * 0.95)], v.back(), m6a.s_launch / n, m6a.s_prod / n,
+                                 m6a.s_fc / n, m6a.s_sel / n, m6a.s_job / n);
+                }
+            }
+            if (m6.on) {   // cumulative since the start, beside the tier's own line
+                if (ajob && ajob->idle()) m6_collect(true);   // the round in flight is finished: its record can go now
+                char fb_txt[160] = "";
+                {
+                    size_t off = 0;
+                    for (int i = 1; i < strata::core::kM6FallbackCount && off + 1 < sizeof fb_txt; ++i)
+                        if (m6.stats.fallback[i] > 0) {
+                            const int n = std::snprintf(fb_txt + off, sizeof fb_txt - off, "%s%s=%lld",
+                                                        off == 0 ? "" : " ",
+                                                        strata::core::m6_fallback_name((strata::core::M6Fallback) i),
+                                                        (long long) m6.stats.fallback[i]);
+                            if (n > 0) off += (size_t) std::min<int>(n, (int) (sizeof fb_txt - off - 1));
+                        }
+                }
+                std::fprintf(stderr, "strata serve: SECC M6 %s: %lld windows captured, %lld rounds asked, %lld forecast, "
+                                     "%lld decided by M6, %lld results not ready%s; mean swaps/round production %.2f, "
+                                     "M6 %.2f; %lld round log record(s)%s\n",
+                             strata::core::m6_mode_name(m6.mode), (long long) m6.stats.windows,
+                             (long long) m6.stats.rounds, (long long) m6.stats.launched, (long long) m6.stats.decided,
+                             (long long) m6.stats.not_ready,
+                             fb_txt[0] != 0 ? (std::string(" fallbacks ") + fb_txt).c_str() : "",
+                             m6.stats.rounds > 0 ? (double) m6.stats.prod_swaps / (double) m6.stats.rounds : 0.0,
+                             m6.stats.rounds > 0 ? (double) m6.stats.m6_swaps / (double) m6.stats.rounds : 0.0,
+                             (long long) m6.log.rounds_written, m6.llog.ok() ? ", logits on" : "");
+                if (m6.draft_on)   // how often a decision had a next window, and how many drafts it read
+                    std::fprintf(stderr, "strata serve: SECC M6 draft input: %lld windows staged, %lld with a next window, "
+                                         "%lld drafts (mean %.2f); rounds launched with a next window %lld of %lld, "
+                                         "drafts read %lld\n",
+                                 (long long) m6.draft_staged, (long long) m6.draft_hn, (long long) m6.draft_nd,
+                                 m6.draft_hn > 0 ? (double) m6.draft_nd / (double) m6.draft_hn : 0.0,
+                                 (long long) m6.draft_round_hn, (long long) m6.stats.launched,
+                                 (long long) m6.draft_round_nd);
             }
             if (src.exchange_rotation())
                 std::fprintf(stderr, "strata serve: exchange rotation: %llu blocks, %llu host memcpy bytes avoided (cumulative payload)\n",
