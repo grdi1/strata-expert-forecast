@@ -324,6 +324,7 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(fs_prepass_test PRIVATE include)
   add_test(NAME fs_prepass_test COMMAND fs_prepass_test)
 
+  # The expert forecaster (docs/EXPERT_FORECAST.md), host side: no model, no GPU, no engine.
   # --dump-hidden: the top-k rule of the router_top_dump kernel, and the .hidden stream's round trip.
   add_executable(secc_topk_rule_test tests/core/secc_topk_rule_test.cpp)
   target_include_directories(secc_topk_rule_test PRIVATE include)
@@ -335,6 +336,23 @@ if(STRATA_BUILD_TESTS)
   add_executable(secc_dump_path_test tests/core/secc_dump_path_test.cpp)
   target_include_directories(secc_dump_path_test PRIVATE include)
   add_test(NAME secc_dump_path_test COMMAND secc_dump_path_test)
+  # The one-pass card selection must return the reference's list exactly.
+  add_executable(secc_m6_select_test tests/core/secc_m6_select_test.cpp src/core/secc_m6.cpp)
+  target_include_directories(secc_m6_select_test PRIVATE include)
+  add_test(NAME secc_m6_select COMMAND secc_m6_select_test)
+  # The engine helpers: the window's used set, the new-request rule, the fp16 rounding, the round log.
+  add_executable(secc_m6_engine_test tests/core/secc_m6_engine_test.cpp src/core/secc_m6_engine.cpp src/core/secc_hidden.cpp)
+  target_include_directories(secc_m6_engine_test PRIVATE include)
+  add_test(NAME secc_m6_engine COMMAND secc_m6_engine_test)
+  # The SECCF2 loader and the CPU forecaster against golden vectors of the Python trainer, on three small random models
+  # (plain, FiLM, FiLM + drafts; tests/fixtures/secc_m6/README.md).
+  add_executable(secc_m6_parity_test tests/core/secc_m6_parity_test.cpp src/core/secc_m6.cpp)
+  target_include_directories(secc_m6_parity_test PRIVATE include)
+  set(_m6_fixtures ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/secc_m6)
+  foreach(_shape plain film draft)
+    add_test(NAME secc_m6_parity_${_shape} COMMAND secc_m6_parity_test ${_m6_fixtures}/${_shape}/model.seccf2.bin
+                                                   ${_m6_fixtures}/${_shape}/golden.bin)
+  endforeach()
 endif()
 
 # ---- strata_plan ----------------------------------------------------------
@@ -603,8 +621,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp
-    # the routing traces beside --dump-routing
-    src/core/secc_trace.cpp src/core/secc_hidden.cpp)
+    # the expert forecaster's host side, in every backend (its CUDA path is secc_m6_cuda, linked into `strata` below)
+    src/core/secc_trace.cpp src/core/secc_hidden.cpp src/core/secc_m6.cpp src/core/secc_m6_engine.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
