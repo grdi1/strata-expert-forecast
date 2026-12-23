@@ -319,6 +319,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(host_limits_test PRIVATE include)
   add_test(NAME host_limits_test COMMAND host_limits_test)
 
+  # the planner's miss count beside a swap space (STRATA_FS_SLOTS): header-only, no GPU
+  add_executable(fs_prepass_test tests/core/fs_prepass_test.cpp)
+  target_include_directories(fs_prepass_test PRIVATE include)
+  add_test(NAME fs_prepass_test COMMAND fs_prepass_test)
+
   # --dump-hidden: the top-k rule of the router_top_dump kernel, and the .hidden stream's round trip.
   add_executable(secc_topk_rule_test tests/core/secc_topk_rule_test.cpp)
   target_include_directories(secc_topk_rule_test PRIVATE include)

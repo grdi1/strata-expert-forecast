@@ -101,6 +101,20 @@ private:
     void fill_loop();
 };
 
+/// The planner's miss accounting beside the swap space (expert_pool_dispatch_multi).  `take(q, ptr)` is asked, once per
+/// distinct routed expert q that is a miss of this plan (`miss[q]`), whether a landed swap-space slot holds it; the
+/// served ones become GPU groups (hit[q], ptr[q]) and must not count as misses: the PCIe share m and the rank rule
+/// (`miss_rank >= nmiss - m`) are defined on the misses that remain.  Returns the number served.
+template <class Take>
+inline int fs_prepass(int nd, const uint8_t* miss, Take&& take, uint8_t* hit, unsigned long long* ptr) {
+    int served = 0;
+    for (int q = 0; q < nd; ++q) {
+        hit[q] = 0;
+        if (miss[q] && take(q, ptr[q])) { hit[q] = 1; ++served; }
+    }
+    return served;
+}
+
 ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
                                        const std::vector<int>& devices);
 

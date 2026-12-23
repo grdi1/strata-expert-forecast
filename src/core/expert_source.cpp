@@ -4874,6 +4874,24 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ++d.tail_experts;
             }
         }
+        // Foresight swap space: the misses a landed swap-space slot serves are GPU groups, not misses of this plan.  They
+        // are settled here, before the PCIe share is picked, so that nmiss counts the misses the CPU / PCIe split really
+        // divides (the walk below skips them in miss_rank; left in nmiss they raised the rank threshold, and fewer experts
+        // went over PCIe than the share asks for).  No swap space: nothing changes.
+        uint8_t fs_hit[kMaxWindowEntries];
+        unsigned long long fs_ptr[kMaxWindowEntries];
+        for (int q = 0; q < nd; ++q) fs_hit[q] = 0;
+        if (d.fs != nullptr) {
+            uint8_t miss_q[kMaxWindowEntries];
+            for (int q = 0; q < nd; ++q) {
+                const int32_t e = ids[distinct[q]];
+                miss_q[q] = !skip_d[q] && e >= 0 && e < d.n_expert &&
+                            d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                            !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e);
+            }
+            nmiss -= fs_prepass(nd, miss_q, [&](int q, unsigned long long& p) { return d.fs->take(d.layers, ids[distinct[q]], p); },
+                                fs_hit, fs_ptr);
+        }
         // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share
         const bool pcie_ok = (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
         int m = pcie_ok ? d.pcie_model.pick(nmiss, (nmiss * d.pcie_num) >> 8) : 0;
@@ -4906,7 +4924,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 2;                        // multi-GPU: the second GPU computes it
                 } else if (helper_holds(e)) {
                     // left to the helper: kind -1 until RemoteExperts::begin() claims the row (see above)
-                } else if (d.fs != nullptr && d.fs->take(d.layers, e, ptr)) {
+                } else if (fs_hit[q]) {
+                    ptr = fs_ptr[q];
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
