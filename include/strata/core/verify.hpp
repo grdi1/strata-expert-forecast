@@ -62,6 +62,7 @@ struct AdaptGate {
 
 class NativeHead;
 class RemoteExpertOpt;
+struct SeccHiddenCapture;   // --dump-hidden / --secc-m6: strata/core/secc_hidden.hpp
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
 using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
@@ -287,6 +288,9 @@ public:
         return true;
     }
     double ms_gate = 0;   ///< host time spent holding a layer's plan for the adaptive copies (decode timing prints it)
+    /// --dump-hidden, --secc-m6: attach the pinned capture buffers BEFORE any window is recorded; the caller keeps them
+    /// alive for the process.  Null records nothing.
+    void set_hidden_capture(SeccHiddenCapture* h) { hid_ = h; }
     cudaStream_t stream() const { return cs_; }
     int device() const { return device_; }
     /// Capture every window size and the commit graph now (a capture syncs the stream: never with a window in flight).
@@ -432,6 +436,7 @@ private:
     bool always_publish_ = false;
     bool adapt_gate_wait(int32_t layer, std::string& err);
     AdaptGate* adapt_gate_ = nullptr;     ///< 0.1.43: STRATA_ADAPT_OVERLAP's gate (null: off)
+    SeccHiddenCapture* hid_ = nullptr;    ///< --dump-hidden / --secc-m6 capture buffers (null: off)
     void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2]);
     cudaEvent_t ev_done_ = nullptr, ev_commit_ = nullptr;
     unsigned long long* prof_pin_ = nullptr;   ///< pinned host copy of the stamps (pipelined windows)

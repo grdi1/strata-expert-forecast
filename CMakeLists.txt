@@ -318,6 +318,18 @@ if(STRATA_BUILD_TESTS)
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
   target_include_directories(host_limits_test PRIVATE include)
   add_test(NAME host_limits_test COMMAND host_limits_test)
+
+  # --dump-hidden: the top-k rule of the router_top_dump kernel, and the .hidden stream's round trip.
+  add_executable(secc_topk_rule_test tests/core/secc_topk_rule_test.cpp)
+  target_include_directories(secc_topk_rule_test PRIVATE include)
+  add_test(NAME secc_topk_rule_test COMMAND secc_topk_rule_test)
+  add_executable(secc_hidden_test tests/core/secc_hidden_test.cpp src/core/secc_hidden.cpp)
+  target_include_directories(secc_hidden_test PRIVATE include)
+  add_test(NAME secc_hidden_test COMMAND secc_hidden_test)
+  # --dump-per-boot: the per-start dump file naming.
+  add_executable(secc_dump_path_test tests/core/secc_dump_path_test.cpp)
+  target_include_directories(secc_dump_path_test PRIVATE include)
+  add_test(NAME secc_dump_path_test COMMAND secc_dump_path_test)
 endif()
 
 # ---- strata_plan ----------------------------------------------------------
@@ -420,6 +432,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/dequant_bf16.cu
                           src/kernels/cuda/qsa_select.cu
                           src/kernels/cuda/verify_kernels.cu
+                          src/kernels/cuda/router_top_dump.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/iq_kernels.cu
                           src/kernels/ngram.cpp
@@ -584,7 +597,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/remote_expert_opt.cu
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
-    src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
+    src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp
+    # the routing traces beside --dump-routing
+    src/core/secc_trace.cpp src/core/secc_hidden.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)

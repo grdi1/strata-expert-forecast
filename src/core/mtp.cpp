@@ -1,6 +1,7 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
 #include "strata/core/pin_budget.hpp"
+#include "strata/core/secc_hidden.hpp"   // --dump-hidden: the capture-buffer layout
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
@@ -1190,6 +1191,13 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                         sample_ + t * N, dummy_inj_, cs);
         }
         g_mp.stamp(13, cs);
+        // --dump-hidden: the MTP hidden state that produces this graph's draft token.  The round and every chain step
+        // record exactly one row (the round copies its accepted row to row 0 first), so slot `hid_rec_slot_` (0 = round,
+        // j = step j) gets sample_'s row 0.  Without h_mtp (--secc-m6 with a model that reads only the final hidden)
+        // nothing is recorded here.
+        if (hid_ != nullptr && hid_rec_slot_ >= 0 && hid_->h_mtp != nullptr)
+            cudaMemcpyAsync(hid_->h_mtp + (size_t) hid_rec_slot_ * hid_->mtp_hidden, sample_, (size_t) N * sizeof(float),
+                            cudaMemcpyDeviceToHost, cs);
         native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
@@ -1305,7 +1313,9 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
         }
         coupled_rec_ = coupled;
         coupled_j_ = 0;
+        hid_rec_slot_ = 0;   // --dump-hidden: this graph produces draft 0
         ok = record_rest(ra, cs_, err);
+        hid_rec_slot_ = -1;
         coupled_rec_ = false;
     }
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
@@ -1336,7 +1346,9 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     coupled_rec_ = coupled;
     coupled_j_ = j;
     g_mp.base = j < kMpGraphs ? j : -1;
+    hid_rec_slot_ = j;   // --dump-hidden: this graph produces draft j
     bool ok = record_forward(1, row, cs_, err);
+    hid_rec_slot_ = -1;
     coupled_rec_ = false;
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
     if (ok) g_mp.stamp(16, cs_);

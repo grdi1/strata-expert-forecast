@@ -27,6 +27,8 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/router_top_dump.hpp"   // --dump-hidden
+#include "strata/core/secc_hidden.hpp"          // ... and the capture-buffer layout
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -1981,6 +1983,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (rs_on_ && G == 1 && n <= 8 && T <= 8)
             strata::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * 8, cs);
+        // --dump-hidden: the top-k router logits of this layer's rows, written by the kernel straight into mapped pinned
+        // memory.  Recorded into the window graph only when the capture has the top-k buffers (--secc-m6 alone arms it
+        // for h_final only).  The logits are final here: the route-prior / route-resident adjustments never touch the
+        // logits themselves but may reorder the top-k.
+        if (hid_ != nullptr && hid_->d_top_id != nullptr)
+            strata::kernels::router_top_dump(logits_ + tb * NE, n, (int) NE, hid_->topk, hid_->d_top_id,
+                                             hid_->d_top_val, (int) g.n_layers, (int) l, (int) tb, cs);
         if (ar_on()) {
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
@@ -2314,6 +2323,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         }
         if (head_ != nullptr && head_->loaded()) {
+            // --dump-hidden, --secc-m6: the window's final hidden states (the last mixer's output per row) to pinned
+            // memory, before the head reads them.  Only the stage that owns the head runs this block; a layer split's
+            // earlier stages write only their layers' top-k dumps.  Recorded in-graph when attached.
+            if (hid_ != nullptr)
+                cudaMemcpyAsync(hid_->h_final, head_mixed_, (size_t) T * N * sizeof(float), cudaMemcpyDeviceToHost, cs);
             try {
                 native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
                 if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) T, (int) n_vocab_)) {

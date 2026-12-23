@@ -34,6 +34,7 @@
 namespace strata::core {
 
 class NativeHead;
+struct SeccHiddenCapture;   // --dump-hidden / --secc-m6: strata/core/secc_hidden.hpp
 
 class MtpDrafter {
 public:
@@ -64,6 +65,9 @@ public:
     /// copies made at load/bind - fewer bytes per draft step; drafts only, the verify window decides every token.
     /// (The prompt path's batched K/V pass keeps the Q8_0 originals.)
     void set_q4(bool proj, bool head) { q4_ = proj; q4_head_ = head; }
+    /// --dump-hidden: attach the pinned capture buffers before any draft graph is recorded.  Each round/step graph then
+    /// copies its `sample_` row (the MTP hidden that produces its draft) to slot j; with null no node is recorded.
+    void set_hidden_capture(SeccHiddenCapture* h) { hid_ = h; }
     /// --mtp-draft-vocab FILE (opt-in; before bind): the draft head's token subset from FILE instead of
     /// rt/draft_vocab.bin (e.g. data/draft_vocab_en.bin, 40K tokens)
     void set_draft_vocab(const std::string& path) { dvocab_path_ = path; }
@@ -264,6 +268,8 @@ private:
     int32_t *h_tok_ = nullptr, *m_tok_ = nullptr, *h_step_ = nullptr, *m_step_ = nullptr;
     int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
+    SeccHiddenCapture* hid_ = nullptr;   ///< --dump-hidden capture buffers (null: off)
+    int hid_rec_slot_ = -1;              ///< ... the draft slot whose graph is recording now (-1: none, no copy)
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
     // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head
     uint8_t* dhead_ = nullptr;

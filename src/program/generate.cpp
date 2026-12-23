@@ -21,6 +21,9 @@
 #include "strata/core/nv_defaults.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/batch_telemetry.hpp"
+#include "strata/core/secc_trace.hpp"      // --dump-routing: the per-window sidecar; STRATA_SECC_PROF timers
+#include "strata/core/secc_hidden.hpp"     // --dump-hidden: the .hidden stream and its capture buffers
+#include "strata/core/secc_dump_path.hpp"  // --dump-per-boot: one set of dump files per engine start
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
@@ -505,6 +508,13 @@ struct Options {
     /// candidate VRAM expert cache is computed from, and it needs no new kernels - the doorbell already
     /// publishes exactly this much to pinned memory.
     std::string dump_routing;
+    /// --dump-hidden: a separate <dump-routing>.hidden stream with, per verify window row, the MTP hidden that produced
+    /// its draft, the target's final hidden of the last accepted row, and the top-32 router logits per layer.  Needs
+    /// --dump-routing.  Off (the default): nothing is allocated and no graph node exists.
+    bool dump_hidden = false;
+    /// --dump-per-boot: give this engine start its own dump files (secc_dump_path.hpp).  Without it a restart that
+    /// reuses the same --dump-routing PATH truncates the earlier trace and its sidecars.
+    bool dump_per_boot = false;
     bool no_capture = false;          // run the layers directly instead of replaying graphs
     bool no_pool = false;             // skip the CPU expert pool: the GPU-only floor
     bool sync_every_layer = false;
@@ -887,6 +897,16 @@ void usage() {
                  "  --dump-layers PATH   write R after EVERY layer, per position: the C1 bisection ladder\n"
                  "  --dump-halves PATH   write both halves' block_out and inject per layer: the half bisection\n"
                  "  --dump-routing PATH  write the routed expert ids and weights per layer per position (P0.S8)\n"
+                 "                       and a window sidecar PATH.windows (one binary record per verify window: id,\n"
+                 "                       rows, drafts and their probabilities, rows kept, timestamps)\n"
+                 "  --dump-hidden        also write PATH.hidden beside the routing dump (needs --dump-routing): per verify\n"
+                 "                       window the last accepted row's final hidden state, and per row the MTP hidden\n"
+                 "                       that produced its draft plus each layer's top-32 router logits (id u16 + fp16).\n"
+                 "                       With the routing dump this is the forecaster's training data.\n"
+                 "  --dump-per-boot      one set of dump files per engine start: X.routing becomes\n"
+                 "                       X.boot-YYYYmmdd-HHMMSS.routing (the .windows/.hidden sidecars follow),\n"
+                 "                       so a restart on the same PATH keeps the earlier files instead of\n"
+                 "                       truncating them (needs --dump-routing)\n"
                  "  --no-capture         run the layers directly instead of replaying graphs\n"
                  "  --shared-late        A/B: shared expert after the CPU pool (default: overlapped with it)\n"
                  "  --keep-canonical     A/B: also load canonical copies of natively served tensors (more VRAM)\n"
@@ -2475,6 +2495,8 @@ int main(int argc, char** argv) {
         else if (a == "--dump-layers") o.dump_layers = next("--dump-layers");
         else if (a == "--dump-halves") o.dump_halves = next("--dump-halves");
         else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
+        else if (a == "--dump-hidden") o.dump_hidden = true;
+        else if (a == "--dump-per-boot") o.dump_per_boot = true;
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
@@ -3040,6 +3062,30 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: STRATA_PRIMARY_DEVICE %d is not supported with a layer split yet\n",
                      primary_device);
         return 2;
+    }
+    // --dump-per-boot: resolve this start's dump path once, before anything opens or names a dump file, so the
+    // routing stream and its .windows / .hidden sidecars agree (secc_dump_path.hpp).
+    if (o.dump_per_boot) {
+        if (o.dump_routing.empty()) {
+            std::fprintf(stderr, "strata generate: --dump-per-boot needs --dump-routing\n");
+            return 2;
+        }
+        o.dump_routing = strata::core::secc_per_boot_dump_path(o.dump_routing, std::time(nullptr));
+        std::fprintf(stderr, "strata generate: --dump-per-boot: this start writes %s (and its .windows%s)\n",
+                     o.dump_routing.c_str(), o.dump_hidden ? ", .hidden" : "");
+    }
+    // --dump-hidden: refuse impossible combinations before the model loads.
+    if (o.dump_hidden) {
+        if (o.dump_routing.empty()) {
+            std::fprintf(stderr, "strata generate: --dump-hidden needs --dump-routing (its records key off the\n"
+                                 "                     same window ids and the routing stream defines them)\n");
+            return 2;
+        }
+        if (o.pipeline_windows >= 2 || o.batch > 0) {   // concurrent windows would race on the capture buffers
+            std::fprintf(stderr, "strata generate: --dump-hidden is off: it needs serial verify windows\n"
+                                 "                     (--pipeline-windows 2 and --batch share one stream's rows)\n");
+            return 2;
+        }
     }
     bool split_own_auto = false;   // #340: the split keeps own prompt buffers by its rule (not --no-prefill-borrow)
     if (o.mmap_experts && !o.shared_expert_arena.empty()) {
@@ -6930,6 +6976,84 @@ int main(int argc, char** argv) {
         }
         drive.routing = routing;
     }
+    // The routing dump's window sidecar (secc_trace.hpp), open exactly when --dump-routing is.
+    std::FILE* secc_windows = nullptr;
+    // --dump-hidden: the .hidden sink, its mapped pinned capture buffers (written by the recorded verify/MTP graphs), and
+    // the previous window's final hidden for row 0 of the next one.  All empty without the flag: no allocation, no graph
+    // node, no work per window.
+    std::unique_ptr<strata::core::SeccHiddenSink> hid_sink;
+    strata::core::SeccHiddenCapture hid_cap;
+    bool hid_prev_valid = false;
+    int64_t hid_prev_end = -1;
+    std::vector<float> hid_prev_final;
+    std::vector<const float*> hid_mh;   // reused per window by hidden_record
+    std::vector<uint8_t> hid_acc;
+    auto hidden_record = [&](const strata::core::SeccWindowInfo& wi) {
+        if (hid_sink == nullptr || !hid_sink->ok()) return;
+        const int T = wi.T, keep = wi.n_keep;
+        hid_mh.resize((size_t) T);
+        const float** mh = hid_mh.data();
+        const bool cont = wi.pos == hid_prev_end;   // same request: row 0's producing hidden is the previous final
+        for (int j = 0; j < T; ++j)
+            mh[(size_t) j] = j == 0 ? (cont && hid_prev_valid ? hid_prev_final.data() : nullptr)
+                                    : (j - 1 < wi.n_drafts ? hid_cap.h_mtp + (size_t) (j - 1) * hid_cap.mtp_hidden
+                                                           : nullptr);   // suffix/chain rows: no MTP step produced them
+        hid_acc.resize((size_t) T);
+        for (int j = 0; j < T; ++j) hid_acc[(size_t) j] = (uint8_t) (j < keep);
+        const float* fin = hid_cap.h_final + (size_t) std::max(0, keep - 1) * hid_cap.d_model;
+        if (!hid_sink->write_window(wi.win, T, fin, wi.row_in, hid_acc.data(), mh, hid_cap.h_top_id,
+                                    hid_cap.h_top_val)) {
+            std::fprintf(stderr, "strata generate: the .hidden write failed at window %lld (turning it off)\n",
+                         (long long) wi.win);
+            hid_sink->close();
+            return;
+        }
+        hid_prev_final.assign(fin, fin + (size_t) hid_cap.d_model);
+        hid_prev_valid = true;
+        hid_prev_end = wi.pos + keep;
+    };
+    {
+        if (routing != nullptr) {
+            const std::string spath = o.dump_routing + ".windows";
+            secc_windows = std::fopen(spath.c_str(), "wb");
+            if (secc_windows == nullptr || !strata::core::secc_sidecar_write_header(secc_windows, o.spec, (int) g.n_layers)) {
+                std::fprintf(stderr, "strata generate: cannot write the window sidecar %s\n", spath.c_str());
+                return 1;
+            }
+        }
+        if (o.dump_hidden) {   // (validated at startup)
+            hid_cap.max_rows = std::max(8, o.spec);
+            hid_cap.n_layers = (int32_t) g.n_layers;
+            hid_cap.n_expert = (int32_t) g.n_expert;
+            hid_cap.topk = 32;
+            hid_cap.d_model = g.n_embd;
+            hid_cap.mtp_hidden = g.n_embd;   // the MTP's final mixer row has the model width (sample_)
+            const size_t top_n = (size_t) hid_cap.max_rows * hid_cap.n_layers * hid_cap.topk;
+            const unsigned fl = cudaHostAllocMapped | cudaHostAllocPortable;
+            if (cudaHostAlloc((void**) &hid_cap.h_final, (size_t) hid_cap.max_rows * hid_cap.d_model * sizeof(float), fl) != cudaSuccess ||
+                cudaHostAlloc((void**) &hid_cap.h_top_id, top_n * sizeof(uint16_t), fl) != cudaSuccess ||
+                cudaHostAlloc((void**) &hid_cap.h_top_val, top_n * sizeof(uint16_t), fl) != cudaSuccess ||
+                cudaHostAlloc((void**) &hid_cap.h_mtp, (size_t) hid_cap.max_rows * hid_cap.mtp_hidden * sizeof(float), fl) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &hid_cap.d_top_id, hid_cap.h_top_id, 0) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &hid_cap.d_top_val, hid_cap.h_top_val, 0) != cudaSuccess) {
+                std::fprintf(stderr, "strata generate: --dump-hidden: the pinned capture buffers failed to allocate\n");
+                return 1;
+            }
+            std::memset(hid_cap.h_top_id, 0, top_n * sizeof(uint16_t));
+            std::memset(hid_cap.h_top_val, 0, top_n * sizeof(uint16_t));
+            hid_sink = std::make_unique<strata::core::SeccHiddenSink>();
+            std::string herr;
+            if (!hid_sink->open(o.dump_routing + ".hidden", hid_cap.n_layers, hid_cap.n_expert, hid_cap.d_model,
+                                hid_cap.mtp_hidden, hid_cap.topk, herr)) {
+                std::fprintf(stderr, "strata generate: %s\n", herr.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "strata generate: --dump-hidden on: %s.hidden (top-32 router logits per row "
+                                 "per layer, MTP hidden per draft, last accepted final hidden; ~%lld B/row)\n",
+                         o.dump_routing.c_str(),
+                         (long long) (6 + 2 * hid_cap.mtp_hidden + 4ll * hid_cap.n_layers * hid_cap.topk));
+        }
+    }
     strata::core::PoolFn pool_fn = o.no_pool ? nullptr : &drive_pool;
     // The hit hook rides the same switch as the pool: with no pool there is no `parts` staging to
     // write into, and a hit path with nowhere to write is a wrong token rather than an error.
@@ -9196,6 +9320,16 @@ int main(int argc, char** argv) {
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
+        }
+        if (hid_sink != nullptr) {   // --dump-hidden: attach to every verifier and the drafter before any window is recorded
+            ver.set_hidden_capture(&hid_cap);    // (the graphs bake the capture in)
+            ver_b.set_hidden_capture(&hid_cap);
+            if (split_same) ver_same.set_hidden_capture(&hid_cap);
+            for (auto& usp : stages) {
+                usp->ver.set_hidden_capture(&hid_cap);
+                usp->ver_b.set_hidden_capture(&hid_cap);
+            }
+            mtp.set_hidden_capture(&hid_cap);
         }
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
@@ -15155,6 +15289,32 @@ int main(int argc, char** argv) {
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
                 const Clock::time_point tw1 = Clock::now();
+                // The window's trace record, now that `a` (the accept count, final here) is known, before the adapt thread starts.
+                if (secc_windows != nullptr || hid_sink != nullptr) {
+                    strata::core::SeccWindowInfo wi;
+                    const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+                    wi.win = rounds;
+                    wi.pos = p;
+                    wi.T = T;
+                    wi.n_keep = a + 1;
+                    wi.n_drafts = (int) std::min<size_t>((size_t) (T - 1), drafts.size());
+                    wi.row_in = window.data();
+                    wi.row_out = outv.data();
+                    wi.drafts = drafts.data();
+                    wi.dprobs = dprob.data();
+                    wi.t_commit_us = now_us;
+                    wi.t_open_us = now_us - (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(tw1 - tw0).count();
+                    if (secc_windows != nullptr) {
+                        const auto tk_side = strata::core::secc_tick(&strata::core::SeccProf::sidecar_us, &strata::core::SeccProf::sidecar_n);
+                        strata::core::secc_sidecar_write_window(secc_windows, wi);
+                        std::fflush(secc_windows);   // a trace survives a crash mid-session
+                    }
+                    {   // STRATA_SECC_PROF: the hidden record's host time (pack + .hidden write + flush)
+                        const auto tk_hid = strata::core::secc_tick(&strata::core::SeccProf::hidrec_us, &strata::core::SeccProf::hidrec_n);
+                        hidden_record(wi);   // (returns at once without --dump-hidden)
+                    }
+                }
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
@@ -15579,6 +15739,8 @@ int main(int argc, char** argv) {
                              100.0 * (double) req_hits / (double) req_look,
                              (long long) req_hits, (long long) req_look, off);
             }
+            if (strata::core::secc_prof_env())   // STRATA_SECC_PROF=1: what the traces and the forecaster cost this thread
+                strata::core::secc_prof().emit(stderr);
             if (drive.d.tail_experts > 0)   // STRATA_ROUTE_TAIL_SKIP, cumulative
                 std::fprintf(stderr, "strata serve: route tail skip: %lld missed experts skipped (%lld entries) since the "
                                      "start\n", (long long) drive.d.tail_experts, (long long) drive.d.tail_skipped);
@@ -16208,6 +16370,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        if (hid_sink != nullptr) {   // --dump-hidden: the non-serve loop's attach (see the serve one)
+            ver.set_hidden_capture(&hid_cap);
+            mtp.set_hidden_capture(&hid_cap);
+        }
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && !ver.tapping()) {
             std::fprintf(stderr, "strata generate: --draft dflash2: the verifier keeps no taps here; the MTP drafts instead\n");
@@ -16722,6 +16888,32 @@ int main(int argc, char** argv) {
                     if (f) std::fclose(f);
                 }
             }
+            // the window's trace record (as in the serve loop)
+            if (secc_windows != nullptr || hid_sink != nullptr) {
+                strata::core::SeccWindowInfo wi;
+                const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                wi.win = rounds;
+                wi.pos = p;
+                wi.T = T;
+                wi.n_keep = a + 1;
+                wi.n_drafts = (int) std::min<size_t>((size_t) (T - 1), drafts.size());
+                wi.row_in = window.data();
+                wi.row_out = outv.data();
+                wi.drafts = drafts.data();
+                wi.dprobs = dprob.data();
+                wi.t_commit_us = now_us;
+                wi.t_open_us = now_us - (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count();
+                if (secc_windows != nullptr) {
+                    const auto tk_side = strata::core::secc_tick(&strata::core::SeccProf::sidecar_us, &strata::core::SeccProf::sidecar_n);
+                    strata::core::secc_sidecar_write_window(secc_windows, wi);
+                    std::fflush(secc_windows);
+                }
+                {   // STRATA_SECC_PROF: the hidden record's host time (pack + .hidden write + flush)
+                    const auto tk_hid = strata::core::secc_tick(&strata::core::SeccProf::hidrec_us, &strata::core::SeccProf::hidrec_n);
+                    hidden_record(wi);
+                }
+            }
             // plan v0.3 P6: the adaptive tier's host work (ranking, copy submission) runs on its own thread while the
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
             std::thread adapt_thr;
@@ -16925,6 +17117,18 @@ int main(int argc, char** argv) {
         std::printf("%-24s %s (%lld records of layer, k, ids, weights)\n", "routing dumped",
                     o.dump_routing.c_str(), (long long) drive.calls);
     }
+    if (secc_windows != nullptr) {
+        std::fclose(secc_windows);
+        secc_windows = nullptr;
+    }
+    if (hid_sink != nullptr) {   // --dump-hidden: flush the sink (the pinned capture buffers go below)
+        std::fprintf(stderr, "strata generate: .hidden: %lld window records\n", (long long) hid_sink->windows_written);
+        hid_sink.reset();
+    }
+    if (hid_cap.h_top_id != nullptr) cudaFreeHost(hid_cap.h_top_id);
+    if (hid_cap.h_top_val != nullptr) cudaFreeHost(hid_cap.h_top_val);
+    if (hid_cap.h_final != nullptr) cudaFreeHost(hid_cap.h_final);
+    if (hid_cap.h_mtp != nullptr) cudaFreeHost(hid_cap.h_mtp);
     if (o.stage_timing) strata::core::stage_timing_report(g.n_layers);
 
     const int64_t decoded = (int64_t) produced.size();
