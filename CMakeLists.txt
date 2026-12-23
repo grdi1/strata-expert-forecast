@@ -534,6 +534,28 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_include_directories(qsa_rows_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_rows_bench PRIVATE strata_kernels CUDA::cudart)
   endif()
+  # The expert forecaster's CUDA path (--secc-m6).  CUDA builds only: the gfx906 / HIP-compat build has no port of it.
+  # Every size comes from the SECCF2 file at run time.
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    add_library(secc_m6_cuda STATIC src/core/secc_m6_cuda.cu src/core/secc_m6.cpp)
+    target_include_directories(secc_m6_cuda PUBLIC include)
+    target_link_libraries(secc_m6_cuda PUBLIC CUDA::cudart)
+    if(STRATA_BUILD_TESTS)
+      # the CUDA path against the CPU reference on the same fixtures; skips (77) without a usable CUDA device
+      add_executable(secc_m6_cuda_parity_test tests/core/secc_m6_cuda_parity_test.cpp)
+      target_link_libraries(secc_m6_cuda_parity_test PRIVATE secc_m6_cuda)
+      foreach(_shape plain film draft)
+        add_test(NAME secc_m6_cuda_parity_${_shape} COMMAND secc_m6_cuda_parity_test
+                 ${_m6_fixtures}/${_shape}/model.seccf2.bin ${_m6_fixtures}/${_shape}/golden.bin)
+        set_tests_properties(secc_m6_cuda_parity_${_shape} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      endforeach()
+      # secc_m6_bench: host cost per window, round latency and, with --profile, the GPU time of every stage.  Built with
+      # the tests but not registered: it measures a machine instead of checking a result.
+      add_executable(secc_m6_bench tests/core/secc_m6_bench.cpp)
+      target_include_directories(secc_m6_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+      target_link_libraries(secc_m6_bench PRIVATE secc_m6_cuda)
+    endif()
+  endif()
   # the QSA selection (block scores on the warp kernel and the tensor-core one, top-k): a GPU bench with a
   # scorer-vs-scorer comparison and an FP64 accuracy gate (synthetic, no model); the ctest runs a 32K context under a
   # 262144-cell capacity (the top-k dispatch follows the capacity) and exits non-zero on a failed gate
