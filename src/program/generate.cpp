@@ -707,8 +707,9 @@ struct Options {
     /// an expert is swapped into the VRAM tier only when its decayed routing count beats the one it replaces by more than
     /// this (--adapt-min-gain; both the blocking and the asynchronous tier)
     float adapt_min_gain = 1.5f;
-    /// --adapt-async 1 (--serve with the resident RAM mode; opt-in): the adaptive tier's rounds advance between verify
-    /// windows on a helper thread instead of one window waiting for a whole round (see the tier in the --serve block).
+    /// --adapt-async 1 (--serve with the resident RAM mode or the arena, one GPU or a layer split; opt-in): the adaptive
+    /// tier's rounds advance between verify windows on a helper thread instead of one window waiting for a whole round
+    /// (see the tier in the --serve block).
     /// Not bit-exact run to run.  0 = the blocking tier.
     int adapt_async = 0;
     int adapt_async_given = -1;      ///< --adapt-async on the command line (-1: not given; then the engine may decide, adapt_async_default.hpp)
@@ -1094,9 +1095,10 @@ void usage() {
                  "                       does not fit.  Same answers as --mmap-experts for the same placement.\n"
                  "  --adapt-min-gain F   the adaptive tier swaps an expert in only when its decayed routing count beats\n"
                  "                       the one it replaces by more than F (default 1.5; higher = fewer, surer swaps)\n"
-                 "  --adapt-async 0|1    --serve with the resident RAM mode or the arena (one GPU): the adaptive\n"
-                 "                       tier's swaps advance between verify windows instead of a window waiting for a\n"
-                 "                       whole round (the arena: copy-in only).  Not bit-exact run to run.  Without the flag,\n"
+                 "  --adapt-async 0|1    --serve with the resident RAM mode or the arena (one GPU or a layer split): the\n"
+                 "                       adaptive tier's swaps advance between verify windows instead of a window waiting for\n"
+                 "                       a whole round (the arena: copy-in only, each card from the arena).  Not bit-exact run\n"
+                 "                       to run.  Without the flag,\n"
                  "                       the expert arena on one CUDA GPU (no --batch) starts blocking and tries it for a\n"
                  "                       while when the swaps hold the windows up, keeping it only if it is faster; 0 = the\n"
                  "                       blocking tier always (also STRATA_ADAPT_ASYNC=0); 1 = always on.\n");
@@ -8232,7 +8234,14 @@ int main(int argc, char** argv) {
         const char* why = !o.serve ? "it needs --serve"
                         : o.adapt_every <= 0 || o.adapt_swaps <= 0 ? "the adaptive tier is off"
                         : !o.resident_cpu_experts && srcp != &arena_src ? "it needs the resident RAM mode, --resident-experts, or the expert arena"
-                        : multi_gpu && srcp == &arena_src ? "not with a layer split in the arena mode"
+                        // a layer split in the arena mode runs the asynchronous tier too: the arena holds every expert,
+                        // page-locked for every card (pinned.cu), so each card copies its own layers in from it on its
+                        // own refill stream (the ahomes below); nothing is copied back or moved in RAM.
+                        // STRATA_ARENA_SPLIT_ASYNC=0 keeps the blocking tier there.
+                        : multi_gpu && srcp == &arena_src && [] {
+                              const char* v = std::getenv("STRATA_ARENA_SPLIT_ASYNC");
+                              return v != nullptr && v[0] == '0';
+                          }() ? "not with a layer split in the arena mode (STRATA_ARENA_SPLIT_ASYNC=0)"
                         : o.pipeline_windows >= 2 && srcp == &arena_src ? "not with --pipeline-windows 2 in the arena mode"
                         : o.batch > 0 && o.batch_groups > 1 ? "not with --batch-groups (the pipelined slot groups)"
                         : peer.valid() ? "not with --peer-device"
@@ -10712,7 +10721,7 @@ int main(int argc, char** argv) {
                 ajob = std::make_unique<JobThread>();
                 std::fprintf(stderr, "strata serve: adaptive tier asynchronous (--adapt-async 1): up to %lld swaps per round, "
                                      "a round every %d windows%s\n", (long long) a_cap, o.adapt_every,
-                             a_arena ? " (arena: copy-in only)" : "");
+                             a_arena ? (ahomes.size() > 1 ? " (arena: copy-in only, each card from the arena)" : " (arena: copy-in only)") : "");
             } else {
                 std::fprintf(stderr, "strata serve: adaptive tier: blocking, and the asynchronous tier is tried once the session "
                                      "shows the swaps hold the windows up (--adapt-async 0 or STRATA_ADAPT_ASYNC=0: never)\n");

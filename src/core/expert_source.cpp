@@ -5645,6 +5645,15 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
 #else
     (void) unbuffered;
 #endif
+#if defined(__linux__)
+    // STRATA_ARENA_DROP_CACHE=1 drops each read from the file cache once it is copied into the arena
+    // (POSIX_FADV_DONTNEED).  The Linux load is buffered: without it the whole model passes through a file cache squeezed
+    // into the RAM the pinned arena leaves, and the kernel reclaims it at the read rate.
+    static const bool drop_cache = [] {
+        const char* v = std::getenv("STRATA_ARENA_DROP_CACHE");
+        return v != nullptr && v[0] == '1';
+    }();
+#endif
     auto worker = [&]() {
         // #230: `fread` on a `FILE*`, as load_experts_ranges (#89): MSVC's `std::ifstream::read` splits a request
         // into 4095-byte freads, which took this path to 0.02 GiB/s on a Windows install without experts.bin.
@@ -5686,6 +5695,9 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                         const uint64_t e = done / per[r] + k;
                         std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], buf.data() + k * per[r], (size_t) per[r]);
                     }
+#if defined(__linux__)
+                    if (drop_cache) (void) posix_fadvise(fileno(f), (off_t) (src + done), (off_t) n, POSIX_FADV_DONTNEED);
+#endif
                 }
             }
         }
@@ -5893,6 +5905,47 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                           (defer_env != nullptr && defer_env[0] != 0 && defer_env[0] != '0');
 #else
     const bool deferred = false;
+#endif
+#if defined(__linux__)
+    // STRATA_ARENA_DROP_CACHE=1 also drops the file cache of the model's files before the arena is reserved.  The weights
+    // read so far sit scattered through RAM; when an arena nearly as large as RAM then takes the last pages, reclaim evicts
+    // them and leaves single free pages between pinned ones: gigabytes "free" without one 16-32 KiB block, and every fork
+    // or journal commit compacts in vain.  Dropped first, the arena takes those pages and what stays free stays in large
+    // blocks.
+    if (const char* dc = std::getenv("STRATA_ARENA_DROP_CACHE"); dc != nullptr && dc[0] == '1') {
+        auto cached_gib = [] {
+            double v = -1.0;
+            if (std::FILE* mf = std::fopen("/proc/meminfo", "r")) {
+                char line[256];
+                while (std::fgets(line, sizeof line, mf) != nullptr)
+                    if (std::strncmp(line, "Cached:", 7) == 0) { v = std::strtod(line + 7, nullptr) / 1048576.0; break; }
+                std::fclose(mf);
+            }
+            return v;
+        };
+        std::vector<std::string> drop;
+        if (from_gguf) {
+            for (int64_t l = 0; l < n_layers; ++l)
+                for (int r = 0; r < 3; ++r) {
+                    const std::string f = expert_gguf_file(gguf_, lay, l, r);
+                    if (std::find(drop.begin(), drop.end(), f) == drop.end()) drop.push_back(f);
+                }
+        } else {
+            drop.push_back(path);
+        }
+        drop.push_back(pack_dir + "/dense.bin");
+        if (!gguf_.empty() && std::find(drop.begin(), drop.end(), gguf_) == drop.end()) drop.push_back(gguf_);
+        const double c0 = cached_gib();
+        int n_dropped = 0;
+        for (const std::string& f : drop) {
+            const int fd = ::open(f.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            if (posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0) ++n_dropped;
+            ::close(fd);
+        }
+        std::fprintf(stderr, "strata generate: expert arena: dropped the file cache of %d model files before the reserve "
+                             "(Cached %.1f -> %.1f GiB) (STRATA_ARENA_DROP_CACHE)\n", n_dropped, c0, cached_gib());
+    }
 #endif
     PinnedArena* a = by_need ? new PinnedArena(arena_bytes + (uint64_t) blob, PinnedArena::ByNeed{}, need_ranges,
                                                max_pinned_bytes, shared_arena_file, pack_hash)

@@ -295,6 +295,37 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         note += std::getenv("STRATA_NO_ARENA_THP") != nullptr
                     ? "; transparent huge pages skipped (STRATA_NO_ARENA_THP)"
                     : "; transparent huge pages are on for every mapping (THP always): MADV_HUGEPAGE not requested";
+    } else if (const uint64_t fh = free_huge_bytes(),
+                   thp_margin = std::getenv("STRATA_ARENA_THP_MARGIN_GIB") != nullptr
+                       ? (uint64_t) std::atof(std::getenv("STRATA_ARENA_THP_MARGIN_GIB")) * (1ull << 30)
+                       : std::max<uint64_t>(4ull << 30, bytes / 16);
+               std::getenv("STRATA_NO_LARGEPAGES") == nullptr && std::getenv("STRATA_ARENA_THP") == nullptr &&
+               std::getenv("STRATA_ARENA_THP_PARTIAL") == nullptr && fh < bytes + thp_margin && fh >= thp_margin + (8ull << 30)) {
+        // The free 2 MiB blocks cannot back the whole arena (an arena of 80% of RAM or more).  MADV_HUGEPAGE on all of it
+        // compacts at every fault past the last free block, and the load stalls for minutes; 4 KB pages on all of it pin
+        // tens of millions of single pages, leave the rest of RAM in single free pages, and every higher-order allocation
+        // of the kernel (journal, network, fork) then compacts for hours.  So huge pages are asked for on the prefix the
+        // free blocks can back now, less a margin, and the tail takes 4 KB pages, which the allocator serves from the
+        // smallest free blocks first.  Pinned (unmovable) huge pages may reach several GiB less than the free blocks
+        // counted: raise STRATA_ARENA_THP_MARGIN_GIB when the load still stalls near the end of the prefix.
+        // STRATA_ARENA_THP_PARTIAL (set to anything) turns this branch off.
+        const uint64_t thp = std::min<uint64_t>(bytes, fh - thp_margin) & ~(kAlign - 1);
+        const std::string four_k = "; using 4 KB pages";
+        if (note.size() >= four_k.size() && note.compare(note.size() - four_k.size(), four_k.size(), four_k) == 0)
+            note.resize(note.size() - four_k.size());
+        char buf[256];
+        if (madvise(p, thp, MADV_HUGEPAGE) == 0) {
+            std::snprintf(buf, sizeof buf,
+                          "; transparent huge pages requested on the first %.1f GiB (MADV_HUGEPAGE), 4 KB pages on the last "
+                          "%.1f GiB: %.1f GiB of free 2 MiB blocks less a %.1f GiB margin",
+                          (double) thp / 1073741824.0, (double) (bytes - thp) / 1073741824.0, (double) fh / 1073741824.0,
+                          (double) thp_margin / 1073741824.0);
+        } else {
+            std::snprintf(buf, sizeof buf, "; MADV_HUGEPAGE on the first %.1f GiB refused (%s): 4 KB pages",
+                          (double) thp / 1073741824.0, std::strerror(errno));
+        }
+        note += buf;
+        std::fprintf(stderr, "strata: expert arena: %s\n", note.c_str());
     } else if (std::getenv("STRATA_NO_LARGEPAGES") == nullptr && std::getenv("STRATA_ARENA_THP") == nullptr &&
                free_huge_bytes() < bytes / 2) {
         // #2126: THP "madvise" + defrag "madvise" makes every fault of a MADV_HUGEPAGE mapping reclaim and compact
@@ -448,6 +479,18 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
         if (!capped && e == cudaSuccess) {
             note = "cudaHostRegister PORTABLE ok; " + note;
             registered_bytes = bytes;
+#ifndef _WIN32
+            // STRATA_ARENA_MLOCK=1 also mlocks the registered arena, so its pages leave the LRU lists for the unevictable
+            // one and reclaim never scans them (pages pinned by the driver stay on the LRU: kswapd tries to swap them out,
+            // page by page).  Needs a sufficient RLIMIT_MEMLOCK; refused, the note says so and the arena works as before.
+            if (const char* m = std::getenv("STRATA_ARENA_MLOCK"); m != nullptr && m[0] == '1') {
+                if (mlock(base, (size_t) bytes) == 0) {
+                    note = "mlocked (unevictable, off the reclaim lists); " + note;
+                } else {
+                    note = std::string("mlock refused (") + std::strerror(errno) + ", RLIMIT_MEMLOCK); " + note;
+                }
+            }
+#endif
         } else if (bounds.size() >= 2 && (capped || clear_error())) {
             // Plan v0.3 P5: the whole range is refused, so pin it slice by slice from the start.  The rest stays
             // resident through the working-set lock below.  (P6: slices may differ in size, one per layer.)
