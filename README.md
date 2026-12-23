@@ -22,6 +22,11 @@
 
 <p align="center"><sub><b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.de.md">Deutsch</a> · <a href="README.fr.md">Français</a> · <a href="README.es.md">Español</a> · <a href="README.pt-BR.md">Português</a></sub></p>
 
+> **This is a fork of [Strata](https://github.com/Niko1221/Strata)**, not the official project. The `expert-forecast` branch adds
+> a small neural network that predicts which experts of a mixture-of-experts model the next decode windows will need, and moves
+> them into graphics memory in advance: [docs/EXPERT_FORECAST.md](docs/EXPERT_FORECAST.md). Everything else is the work of
+> Strata's authors and contributors. For the desktop app, releases and support, use the original project.
+
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
 ## Models
